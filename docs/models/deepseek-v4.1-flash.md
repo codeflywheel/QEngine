@@ -101,7 +101,8 @@ is ready about 41 s after start with the files in the page cache.
 
 - Text only: no images. No logprobs, no presence / frequency penalty (the DSV4 sampler has none). Activation
   steering works with your own vectors (`QE_STEER` / `QE_STEER_DIR`: hidden size 5120, layers 0..39, or one shared
-  direction; see [Activation steering](../advanced.md#activation-steering)); no vector is included for this model.
+  direction; see [Activation steering](../advanced.md#activation-steering)); no vector is included for this model. A third-party single-direction refusal-ablation file
+  loads as the shared form with a sidecar (see [a third-party single-direction ablation file](../advanced.md#a-third-party-single-direction-ablation-file-deepseek-v41-flash)).
 - **Constrained replies**: structured output and `tool_choice` `required` / a named tool decode greedy replies
   (temperature 0) on DSpark passes, each pass checked against the grammar (the same text as one masked step per
   token, about 1.6x faster); sampled constrained replies decode one token per step without drafts, so they are slower.

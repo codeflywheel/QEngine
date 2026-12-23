@@ -1353,6 +1353,26 @@ under `dropped`. A vector asked for explicitly (`QE_STEER_DEFAULT`, Docker `QE_S
 `QE_STEER` file) that cannot be loaded stops the start with one message instead; a request naming a dropped vector
 gets a 400 with the reason. Own vectors: add the checkpoint's `qengine_checkpoint` to `compatibility.model`.
 
+#### A third-party single-direction ablation file (DeepSeek-V4.1-Flash)
+
+A refusal-direction file published by a third party is often a llama.cpp control-vector GGUF with a single F32 tensor
+(`direction.<n>`, 5120 values, fitted at one layer) whose strength lives in its own metadata. Load it as the shared form:
+
+1. Write a sidecar next to it (`<file>.json`, or `QE_STEER_META=<path>`) with `"mode": "project"`, `"dir": "shared"`,
+   `"scale"` (the file's own strength; QEngine does not read third-party metadata keys), `"hidden_size": 5120`, `direction`,
+   `effects.intended` and, to pin the exact bytes, `vector_file_sha256`.
+2. `QE_STEER=<file> QE_STEER_META=<sidecar>`. `QE_STEER` accepts any file name (the content is checked, not the extension;
+   the vector's name is the sidecar's `name`, else the file name without a trailing `.gguf`); only `QE_STEER_DIR` scans for
+   `*.gguf`. A lone `QE_STEER` vector is the server default, so every request is ablated unless it sends `"ablate": false`; `QE_STEER_DEFAULT=off`
+   loads it without making it the default (a request then opts in with `"ablate": true`, which picks the lone loaded
+   vector, or `"steering": "<name>"`).
+
+The direction is removed (scale times its component) from the attention output and the full FFN output of layers 0..39
+before they enter the 4 hyper-connection streams, as for any `project` vector above. Notes: the DSpark draft head is not
+steered; cached prefixes are keyed by the selection, so a request that flips `ablate` does not reuse another selection's
+KV rows; the server does not start with `DSV4_DEFER` set (any value) while a vector is loaded. `GET /v1/steering` lists the
+vector and the default.
+
 ### Per-request selection
 
 Every OpenAI and Anthropic request may carry a `steering` field; at most one vector is active per request:
@@ -1366,7 +1386,12 @@ Every OpenAI and Anthropic request may carry a `steering` field; at most one vec
 ```
 
 - Without the field (or `true`) the server default applies; `false` turns steering off. `"ablate": true` / `false` is
-  accepted as an alias of `"steering": true` / `false` (`steering` wins when both are given).
+  accepted as an alias of `"steering": true` / `false` (`steering` wins when both are given; `null` counts as absent).
+  Once a vector is loaded, any other `ablate` value (`0`, `"false"`) is HTTP 400 (`"param": "ablate"`), also when
+  `steering` is given; it was previously ignored. On a server with no default vector and exactly one loaded
+  (`QE_STEER_DEFAULT=off`), `"ablate": true` selects that vector (`"steering": true` still needs a default); with
+  several and no default it is HTTP 400 (`"param": "ablate"`: name one with `steering`). A server without vectors ignores
+  `ablate`.
 - `scale` multiplies the chosen mode's default scale. `mode` overrides the default mode; without `layers` the chosen
   mode's default range applies. `layers` (`[lo, hi]`, inclusive) must lie within the file's layers.
 - An unknown vector (the reply lists the loaded ones), a bad mode, a bad layer range or an unknown field gets HTTP 400.
