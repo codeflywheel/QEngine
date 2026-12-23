@@ -13,6 +13,7 @@
 // retries then poison (L9), reads only by reader threads (H1: without one the request never completes)); the cold-list fix
 // (src/cold_groups.h: an INT8 shared expert with no resident routed group); pool reads that end at the end of the file,
 // set_retry, err_one apart from err (M3, N1).
+#include <atomic>
 #include "cold_groups.h"
 #include "disk_tier_file.h"
 #include "disk_tier_gate.h"
@@ -241,18 +242,30 @@ static void file_tests2() {
 }
 
 // ---- the reader pool with fake syscalls
-static int g_short = 0, g_eintr = 0, g_fail_fd = -1, g_fail_left = 0, g_corrupt_left = 0;
+// The pool calls these from its reader threads at once: every injected fault is taken with one atomic step, so two
+// threads can never both take the last one (a plain `if (left > 0) left--` let 4 failures through where 3 were asked:
+// disk_tier_ram_unit:293 failed about 1 run in 60 under load).
+static std::atomic<int> g_short{0}, g_eintr{0}, g_fail_fd{-1}, g_fail_left{0}, g_corrupt_left{0};
+static bool take(std::atomic<int>& left) {   // one fault from `left`, if any is left
+    int v = left.load();
+    while (v > 0 && !left.compare_exchange_weak(v, v - 1)) {}
+    return v > 0;
+}
 static ssize_t fake_pread(int fd, void* buf, size_t n, off_t off) {
-    if (fd == g_fail_fd && g_fail_left > 0) { g_fail_left--; errno = EIO; return -1; }
-    if (g_eintr > 0 && (g_eintr--) % 2) { errno = EINTR; return -1; }
+    if (fd == g_fail_fd.load() && take(g_fail_left)) { errno = EIO; return -1; }
+    {   // EINTR on every other call while any are left (the old `(g_eintr--) % 2`)
+        int v = g_eintr.load();
+        while (v > 0 && !g_eintr.compare_exchange_weak(v, v - 1)) {}
+        if (v > 0 && v % 2) { errno = EINTR; return -1; }
+    }
     size_t m = n;
-    if (g_short > 0 && n > 4096) { g_short--; m = 4096; }  // (short read)
+    if (n > 4096 && take(g_short)) m = 4096;  // (short read)
     const ssize_t r = pread(fd, buf, m, off);
-    if (r > 0 && g_corrupt_left > 0) { g_corrupt_left--; static_cast<char*>(buf)[0] ^= 1; }
+    if (r > 0 && take(g_corrupt_left)) static_cast<char*>(buf)[0] ^= 1;
     return r;
 }
 static ssize_t fake_pwrite(int fd, const void* buf, size_t n, off_t off) {
-    if (g_short > 0 && n > 4096) { g_short--; n = 4096; }
+    if (n > 4096 && take(g_short)) n = 4096;
     return pwrite(fd, buf, n, off);
 }
 static void pool_tests() {
