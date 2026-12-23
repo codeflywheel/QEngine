@@ -4755,9 +4755,9 @@ def build_app(gen: Generator, args):
         no_calls = tchoice is not None and tchoice["mode"] == tool_choice.NONE
         try:
             steer = resolve_steering(gen.steer, body)
-        except ValueError as ex:
+        except ValueError as ex:   # (steering.SteeringError: param "steering" or "ablate")
             return JSONResponse({"error": {"message": str(ex), "type": "invalid_request_error",
-                                           "param": "steering"}}, status_code=400)
+                                           "param": getattr(ex, "param", "steering")}}, status_code=400)
         t_pr0 = time.time()
         try:
             ids, aff = gen.prompt(openai_messages(body["messages"]), tools, kw, body.get("metadata"), track=True,

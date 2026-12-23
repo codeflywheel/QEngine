@@ -212,7 +212,10 @@ HTTP 400. No vision quality benchmark yet. Details: [docs/advanced.md](advanced.
 
 Qwen3.8-27B, Flash-Next, DeepSeek-V4.1-Flash, GLM-5.3-Flash and Inkling-2-Mini can steer the model with control vectors in the llama.cpp
 control-vector GGUF format (plus a JSON sidecar), in `add` or `project` mode, chosen per request with a `steering`
-field (`"ablate": true / false` is an alias of `"steering": true / false`). DeepSeek-V4.1-Flash, GLM-5.3-Flash and Inkling-2-Mini also take a single
+field (`"ablate": true / false` is an alias of `"steering": true / false`; `null` counts as absent; on a server with no default
+vector and exactly one loaded, `"ablate": true` selects that vector, with several it is HTTP 400). **Behaviour change:** once a
+vector is loaded, an `ablate` other than `true`, `false` or `null` (`0`, `"false"`) is HTTP 400 with `"param": "ablate"`, also
+when the request carries `steering` too; it was previously ignored, so a malformed opt-out was served ablated. DeepSeek-V4.1-Flash, GLM-5.3-Flash and Inkling-2-Mini also take a single
 direction for all layers (sidecar `"dir": "shared"`) and project it out of every attention and MoE output. QEngine ships one vector for
 Flash-Next, **off by default**: `refusal_projection`, which projects a refusal direction out of the residual stream so
 the model declines far fewer requests. Removing refusals removes a safety behaviour of the model; you are responsible
