@@ -14,6 +14,8 @@
 #include <unistd.h>
 
 #include "dsv4.h"
+#include "dsv4_capi_args.h"   // [dsv4-dspark-iq] capi_parse (the arguments string -> Options)
+#include "dsv4_draft_stats.h" // [dsv4-draft-stats] qe_draft_stats (per server slot)
 #include "../steer.h"
 #include "../gpu_diag.h"
 
@@ -70,44 +72,8 @@ struct H {
     bool stats = getenv("DSV4_STATS") && atoi(getenv("DSV4_STATS")) == 1;
     double st_ms = 0, st_lane = 0, st_route = 0, st_hostb = 0, st_laneb = 0;
     long st_pass = 0, st_tok = 0;
+    DraftSlots dst;   // [dsv4-draft-stats] decode steps, drafts verified / accepted per server slot (qe_draft_stats)
 };
-bool parse(const char* args, Options& o, std::string& err) {
-    std::istringstream is(args ? args : "");
-    std::string a;
-    auto nx = [&](std::string& v) { return (bool)(is >> v); };
-    while (is >> a) {
-        std::string v;
-        if (!nx(v)) { err = "missing value for " + a; return false; }
-        if (a == "--gguf") o.gguf_model = v;
-        else if (a == "--dspark-dir") o.dspark_dir = v;
-        else if (a == "--cache-dir") o.cache_dir = v;
-        else if (a == "--profile") o.profile = v;
-        else if (a == "--ctx") o.maxctx = atoi(v.c_str());
-        else if (a == "--ctx-static") o.ctx_static = std::max(0, atoi(v.c_str()));   // [dsv4-rel8-ctxdef]
-        else if (a == "--kv-pool-mib") o.kv_pool_mib = std::max(0, atoi(v.c_str()));   // [dsv4-rel4-p2]
-        else if (a == "--dspark") o.dspark = atoi(v.c_str());
-        else if (a == "--dspark-tau") o.dspark_tau = (float)atof(v.c_str());
-        else if (a == "--car-margin") o.car_margin = (float)atof(v.c_str());
-        else if (a == "--drop-w") {   // [dsv4-rel2-dropw] 0 = exact routing (all 6); review dsv4_rel2 rel2b L1: validated
-            char* end = nullptr;
-            const float dv = strtof(v.c_str(), &end);
-            if (end == v.c_str() || *end != 0 || !std::isfinite(dv) || dv < 0.f || dv > 1.5f) {
-                err = "--drop-w: a value in [0, 1.5] (0 = exact routing)";
-                return false;
-            }
-            o.drop_w = dv;
-        }
-        else if (a == "--cpu-threads") o.cpu_threads = atoi(v.c_str());
-        else if (a == "--dyn-window") o.dyn_window = atoi(v.c_str());   // [dsv4-rel6-sched] tests: -1 = frozen tier
-        else if (a == "--reserve-gb") o.reserve_gb = atof(v.c_str());
-        else if (a == "--chunk") o.chunk = atoi(v.c_str());
-        else if (a == "--host-budget-gib") o.host_budget_gib = atof(v.c_str());
-        else if (a == "--tier-reset" || a == "--archive-gib") continue;   // (read by dsv4_create)
-        else { err = "unknown argument " + a; return false; }
-    }
-    if (o.gguf_model.empty()) { err = "--gguf DIR is required"; return false; }
-    return true;
-}
 // [dsv4-rel1-arch] tokens of `toks` (+ the pending `next`) that a prompt reuses as a whole-sequence prefix, or the
 // snapshot length when the prompt extends the snapshot (snap_ok) and that is longer; mode 1 / 2, 0 = nothing
 int reusable(const std::vector<int>& toks, int next, const std::vector<int>& snap, bool snap_ok, const int* ids, int n,
@@ -288,7 +254,7 @@ void* dsv4_create(const char* args) {
     }
     h->o.maxctx = 32768;
     std::string err;
-    if (!parse(args, h->o, err)) {
+    if (!capi_parse(args, h->o, err)) {
         fprintf(stderr, "dsv4_create: %s\n", err.c_str());
         delete h;
         return nullptr;
@@ -732,6 +698,11 @@ int dsv4_step(void* p, int* out, int cap) {
     h->toks.push_back(h->next);
     int n = 0;
     for (size_t i = 0; i < got.size() && n < cap; i++) out[n++] = got[i];
+    {   // [dsv4-draft-stats] this step on the slot the server named: n tokens = the accepted drafts + 1
+        bool lk = false;
+        const int nd = spec_drafted(h->e, &lk);
+        h->dst.add(n, nd, lk);
+    }
     for (int i = 0; i + 1 < n; i++) h->toks.push_back(out[i]);   // all but the last are inputs already fed
     h->next = n ? out[n - 1] : -1;
     return n;
@@ -879,6 +850,12 @@ int qe_set_steering_ex(void* p, int vec, float scale, int mode, int lo, int hi) 
 }
 int qe_set_steering(void* p, int vec, float scale) { return qe_set_steering_ex(p, vec, scale, -1, -1, -1); }
 const char* qe_steer_info(void* p) { return ((H*)p)->sinfo.c_str(); }
+// [dsv4-draft-stats] the draft counters the server reads for every engine (server/engine_stats.py: draft_n /
+// draft_n_accepted in a response's timings, the [stats] SpecDecoding line). The engine serves its requests in turns on
+// one sequence, so the server names the slot whose dsv4_step calls follow; qe_draft_stats: out[5] = {decode steps,
+// DSpark drafts verified, accepted, lookup drafts verified, accepted} of a slot since dsv4_create (dsv4_draft_stats.h)
+void dsv4_draft_slot(void* p, int slot) { ((H*)p)->dst.bind(slot); }
+void qe_draft_stats(void* p, int slot, long long* out) { ((H*)p)->dst.read(slot, out); }
 // [dsv4-rel6-sched] DSV4_STATS=1: out7 = passes, tokens, pass ms, CPU lane ms, route wait ms, host GB read, lane GB
 // (sums since the start); 0 = statistics off
 int dsv4_stats(void* p, double* out7) {

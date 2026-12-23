@@ -45,6 +45,8 @@
 #include "dsv4_sample.h"  // release prep [dsv4-rel-sample]
 #include "gguf_iq.h"
 #include "gguf_reader.h"
+#include "dspark_fmt.h"   // [dsv4-dspark-iq]
+#include "dspark_iqchk.h" // [dsv4-dspark-iq] DSV4_DSPARK_IQCHK (debug)
 #include <cuda_profiler_api.h>
 #include <nvtx3/nvToolsExt.h>
 
@@ -1001,6 +1003,8 @@ public:
     int snap_req = -1, snap_pos = -1, snap_cone = 0;
     int snap_got[4] = {};
     bool have_draft = false;
+    int ds_last_nd = 0;                 // [dsv4-draft-stats] the drafts the last decode_spec call verified (0: a plain
+    bool ds_last_lk = false;            // step), and whether they were the prompt lookup's (spec_drafted)
     // R8 adaptive DSpark: running ms per token of verify passes and of plain steps (EMA), current mode and its counter
     double ds_ms_spec = 0, ds_ms_plain = 0;
     double ds_wms = 0, ds_wtok = 0;     // R19 [dsv4-r19-judge]: the passes' ms and tokens since the last judgement
@@ -2501,15 +2505,23 @@ static double host_budget(const Options& o) {   // pinned host bytes for experts
     }
     return b;
 }
+// [dsv4-dspark-iq] the drafter's cb3 experts in the pack / cache dir: draft_cb3.bin of a pack; the GGUF mode names the
+// file after the drafter (o.dspark_cb3_name = draft_cb3-<key>.bin, set by gm_prepare), so two drafters never share one
+static std::string dspark_cb3_path(const Options& o) {
+    return o.packed + "/" + (o.dspark_cb3_name.empty() ? "draft_cb3.bin" : o.dspark_cb3_name);
+}
 static double dspark_bytes(const Options& o) {
     struct stat sb;
-    const bool cb3 = o.dspark_cb3 && stat((o.packed + "/draft_cb3.bin").c_str(), &sb) == 0 &&
+    const bool cb3 = o.dspark_cb3 && stat(dspark_cb3_path(o).c_str(), &sb) == 0 &&
                      (size_t)sb.st_size == 3 * DS_NE * expert_bytes(XF_CB3);   // R8: as load_dspark decides
-    return 3 * (190e6 + kv_bytes(o, false) + DS_NE * (double)expert_bytes(cb3 ? XF_CB3 : XF_FP4)) + 80e6 + 2 * 66.2e6 +
+    // [dsv4-dspark-iq] native i-quant experts (o.dspark_xf, set by gm_prepare): their own size (IQ2_XXS 9.1 MB per expert)
+    const XFmt xf = o.dspark_xf ? (XFmt)o.dspark_xf : cb3 ? XF_CB3 : XF_FP4;
+    return 3 * (190e6 + kv_bytes(o, false) + DS_NE * (double)expert_bytes(xf)) + 80e6 + 2 * 66.2e6 +
            (double)WIN * 3 * D * 4 + 30e6;
 }
 // R22 [dsv4-r22-dmoe8]: the drafter's cb3 MoE in int8 (repacked experts, prmt codebook, dp4a); DSV4_NODMOE8=1 = the
-// R19 fp32 kernel (decided at load: the expert layout differs)
+// R19 fp32 kernel (decided at load: the expert layout differs). [dsv4-dspark-iq] A switch of the cb3 path only: the
+// native i-quant drafter (--dspark-iq 1) has one kernel and ignores DSV4_NODMOE8 and DSV4_NODMOEG
 static const bool g_dmoe8 = getenv("DSV4_NODMOE8") == nullptr;
 // R22 [dsv4-r22-di8]: the drafter's attention / shared-expert FP8 linears as int8 + dp4a; DSV4_NODI8=1 = FP8 (at load)
 static const bool g_di8 = getenv("DSV4_NODI8") == nullptr;
@@ -2580,7 +2592,49 @@ static void load_dspark(Engine* E) {
         tab[DS_NE] = -1;   // the router's padding id (TOPK-wide layout, 3 used)
         W.d_slot = (int*)dmalloc(tab.size() * 4);
         DCK(cudaMemcpy(W.d_slot, tab.data(), tab.size() * 4, cudaMemcpyHostToDevice));
-        const std::string dcb = E->o.packed + "/draft_cb3.bin";
+        if (E->o.dspark_xf) {   // [dsv4-dspark-iq] native i-quant experts (--dspark-iq 1; e.g. dspark-xs2: IQ2_XXS): the
+            // GGUF rows de-interleaved by gg_repack (codes, then the fp16 d: the layout of the main model's GGUF experts),
+            // on the host, one copy per stage; never a draft_cb3.bin (gm_prepare set dspark_cb3 = 0)
+            const XFmt xf = (XFmt)E->o.dspark_xf;
+            DCHECK(c.d_gg, "DSpark --dspark-iq 1: no i-quant grids on card %d (GGUF model mode only)", c.dev);
+            const size_t XBI = expert_bytes(xf), nb = (size_t)DS_NE * XBI;
+            const char* wn[3] = {"w1", "w3", "w2"};
+            const int Nm[3] = {INTER, INTER, D}, Km[3] = {D, D, INTER};
+            std::vector<const TensorInfo*> raw((size_t)DS_NE * 3);
+            for (int e = 0; e < DS_NE; e++)
+                for (int m = 0; m < 3; m++) {
+                    const std::string nm = f + "experts." + std::to_string(e) + "." + wn[m] + ".weight";
+                    const TensorInfo& t = st.get(nm);
+                    DCHECK(t.nbytes == mat_bytes(mat_fmt(xf, m), Nm[m], Km[m]), "DSpark i-quant expert %s: %zu bytes", nm.c_str(),
+                           t.nbytes);
+                    raw[(size_t)e * 3 + m] = &t;
+                }
+            // the stage's bytes (1.2 GB of IQ2_XXS) come through the file mapping: the experts are spread over threads, so
+            // a drafter that is not in the page cache is read by all of them at once instead of by one thread's page
+            // faults (as gm_draft_cb3 converts an MXFP4 drafter)
+            std::vector<uint8_t> hbuf(nb);
+            std::atomic<int> next{0};
+            auto wk = [&] {
+                for (int e; (e = next.fetch_add(1)) < DS_NE;) {
+                    MatView mv[3];
+                    expert_views(xf, hbuf.data() + (size_t)e * XBI, mv);
+                    for (int m = 0; m < 3; m++)
+                        gg_repack(mat_fmt(xf, m), (const uint8_t*)raw[(size_t)e * 3 + m]->data, Nm[m], Km[m], (uint8_t*)mv[m].q);
+                }
+            };
+            std::vector<std::thread> th;
+            const int nt = std::max(1, std::min(16, (int)std::thread::hardware_concurrency() - 2));
+            for (int k = 0; k < nt; k++) th.emplace_back(wk);
+            for (auto& t : th) t.join();
+            W.xslots = (uint8_t*)dmalloc(nb);
+            DCK(cudaMemcpy(W.xslots, hbuf.data(), nb, cudaMemcpyHostToDevice));
+            if (!c.d_dq8) {   // int8 activations per 32 (gg_q8x_launch), as the cb3 int8 path
+                c.d_dq8 = (int8_t*)dmalloc((size_t)MAXR * (D + TOPK * INTER));
+                c.d_dq8s = (float*)dmalloc((size_t)MAXR * (D + TOPK * INTER) / 32 * 4);
+            }
+            continue;
+        }
+        const std::string dcb = dspark_cb3_path(E->o);   // [dsv4-dspark-iq] (a pack's draft_cb3.bin, or the drafter's own)
         struct stat sb;
         if (E->o.dspark_cb3 && stat(dcb.c_str(), &sb) == 0 && (size_t)sb.st_size == 3 * DS_NE * expert_bytes(XF_CB3)) {
             const size_t XB3 = expert_bytes(XF_CB3), nb = (size_t)DS_NE * XB3;
@@ -2655,7 +2709,7 @@ static void load_dspark(Engine* E) {
     E->dspark = true;
     DCHECK(E->L[DS_T0].card == (int)E->cards.size() - 1, "DSpark: target layer %d is not on the last card", DS_T0);
     logf_("DSpark draft head loaded on card %d (3 stages, %d experts each%s, block %d)\n", c.dev, DS_NE,
-          E->M[0].xcb3 ? " as cb3g128" : "", E->o.dspark_n);
+          E->o.dspark_xf ? " as native i-quants" : E->M[0].xcb3 ? " as cb3g128" : "", E->o.dspark_n);
 }
 
 static void mem_guard(Engine* E, bool force);
@@ -11825,6 +11879,55 @@ static const bool dmoe_g = getenv("DSV4_NODMOEG") == nullptr;
 static const bool E_gahead_off = getenv("DSV4_NOGAHEAD") != nullptr;   // R19: no speculative capture in draft_block
 // R22 [dsv4-r22-dshs]: the drafter's shared expert on the side stream beside its routed experts; DSV4_NODSHS=1 off
 static const bool g_dshs = getenv("DSV4_NODSHS") == nullptr;
+// [dsv4-dspark-iq] DSV4_DSPARK_IQCHK=1 (debug; a GPU check of the native i-quant drafter MoE): the first eager block
+// of each draft stage is computed again on the host and compared with what the kernels wrote (dspark_iqchk.h: fp32
+// weights decoded from the drafter file's own bytes, not from the VRAM copy, so the load is checked too; gate / up
+// and down of every routed choice, with the kernels' int8 activations and with the fp32 ones). One line per stage on
+// stderr; a stage that fails stops the process
+static const bool g_dsp_iqchk = getenv("DSV4_DSPARK_IQCHK") != nullptr;
+static void dspark_iq_check(Engine* E, Card& c, Layer& W, int R, cudaStream_t st, const int* d_ids, const int8_t* d_hq,
+                            const float* d_hs) {
+    static bool done[3] = {};
+    const int stage = W.lid - NL;
+    if (stage < 0 || stage > 2 || done[stage]) return;
+    cudaStreamCaptureStatus cap = cudaStreamCaptureStatusNone;
+    DCK(cudaStreamIsCapturing(st, &cap));
+    if (cap != cudaStreamCaptureStatusNone) return;   // (a pass being captured has no results yet: the next eager one)
+    done[stage] = true;
+    DCK(cudaStreamSynchronize(st));
+    const size_t nx = (size_t)R * D, nh = (size_t)R * TOPK * INTER, ny = (size_t)R * TOPK * D;
+    std::vector<float> x(nx), xs(nx / 32), gu(2 * nh), hh(nh), hs(nh / 32), yx(ny);
+    std::vector<int8_t> xq(nx), hq(nh);
+    std::vector<int> ids((size_t)R * TOPK);
+    auto down = [](void* host, const void* dev, size_t bytes) { DCK(cudaMemcpy(host, dev, bytes, cudaMemcpyDeviceToHost)); };
+    down(x.data(), c.x, nx * 4);
+    down(xq.data(), c.d_dq8, nx);
+    down(xs.data(), c.d_dq8s, nx / 32 * 4);
+    down(ids.data(), d_ids, ids.size() * 4);
+    down(gu.data(), c.d_gu, 2 * nh * 4);
+    down(hh.data(), c.d_hh, nh * 4);
+    down(hq.data(), d_hq, nh);
+    down(hs.data(), d_hs, nh / 32 * 4);
+    down(yx.data(), c.d_yx, ny * 4);
+    const XFmt xf = (XFmt)E->o.dspark_xf;
+    const char* wn[3] = {"w1", "w3", "w2"};
+    const int Nm[3] = {INTER, INTER, D}, Km[3] = {D, D, INTER};
+    auto raw = [&](int e, int m) {
+        const TensorInfo& t = E->stf.get("mtp." + std::to_string(stage) + ".ffn.experts." + std::to_string(e) + "." + wn[m] +
+                                         ".weight");
+        DCHECK(t.nbytes == mat_bytes(mat_fmt(xf, m), Nm[m], Km[m]), "DSV4_DSPARK_IQCHK: expert %d %s: %zu bytes", e, wn[m],
+               t.nbytes);
+        return (const uint8_t*)t.data;
+    };
+    const DspIqChk r = dsp_iq_check(xf, R, DS_NE, ids.data(), raw, x.data(), xq.data(), xs.data(), gu.data(), hh.data(),
+                                    hq.data(), hs.data(), yx.data());
+    fprintf(stderr, "DSV4_DSPARK_IQCHK stage %d: %d rows, %d routed choices (%d padding), against the fp32-weight reference: "
+            "gate/up worst output %.3g of the RMS (int8 activations, limit %g), relative L2 %.3g (fp32 activations, limit %g); "
+            "down %.3g, %.3g: %s\n",
+            stage, R, r.routed, r.padded, r.rq[0], DSP_IQCHK_LQ, r.rf[0], DSP_IQCHK_LF, r.rq[1], r.rf[1], r.ok ? "ok" : "FAIL");
+    DCHECK(r.ok, "DSV4_DSPARK_IQCHK: the native i-quant drafter MoE of stage %d differs from its fp32 reference: %s", stage,
+           r.bad.c_str());
+}
 static void moe_draft(Engine* E, Card& c, Layer& W, int R) {
     cudaStream_t st = c.st;
     const bool shs = g_dshs && W.sh_w1.si;   // (int8 linears: own side-stream scratch)
@@ -11850,7 +11953,29 @@ static void moe_draft(Engine* E, Card& c, Layer& W, int R) {
         g_drids[48 * k + 47] = 1;
     }
     const size_t XB = expert_bytes(XF_FP4);
-    if (W.xcb3 && c.d_dq8) {   // R22 [dsv4-r22-dmoe8]: x int8 per 32 straight from c.x (no FP8 rounding first)
+    if (E->o.dspark_xf) {   // [dsv4-dspark-iq] native i-quant experts: the main model's GGUF expert kernel (k_moe_gq2, int8
+        // activations per 32, dp4a) on the grids of c.d_gg; slot table = the identity, padding id -> -1 (as cb3)
+        const XFmt xf = (XFmt)E->o.dspark_xf;
+        const size_t XBI = expert_bytes(xf);
+        int8_t* hq = c.d_dq8 + (size_t)MAXR * D;
+        float* hs = c.d_dq8s + (size_t)MAXR * D / 32;
+        gg_q8x_launch(c.x, R * D, c.d_dq8, c.d_dq8s, st);
+        DPT("moe route + q", st);
+        lchk_pre();   // (DSV4_LCHECK=1, as the cb3 int8 branch below)
+        gg_moe_launch_q2<4, 1>(0, mat_fmt(xf, 0), c.d_dq8, c.d_dq8s, rids, W.d_slot, W.xslots, 0, XBI, (uint8_t)xf, c.d_gg,
+                               c.d_gu, R, st);
+        lchk("k_moe_gq2 gate/up (drafter)");
+        DPT("moe iq gate/up", st);
+        k_moe_glu<<<cdiv((size_t)R * TOPK * INTER, 256), 256, 0, st>>>(c.d_gu, rw, rids, W.d_slot, R, c.d_hh, nullptr);
+        gg_q8x_launch(c.d_hh, R * TOPK * INTER, hq, hs, st);
+        DCK(cudaMemsetAsync(c.d_yx, 0, (size_t)R * TOPK * D * 4, st));   // padding rows (sl < 0 returns)
+        DPT("moe glu + q + memset", st);
+        gg_moe_launch_q2<4, 1>(1, mat_fmt(xf, 2), hq, hs, rids, W.d_slot, W.xslots, 0, XBI, (uint8_t)xf, c.d_gg, c.d_yx,
+                               R, st);
+        lchk("k_moe_gq2 down (drafter)");
+        DPT("moe iq down", st);
+        if (g_dsp_iqchk) dspark_iq_check(E, c, W, R, st, rids, hq, hs);   // (DSV4_DSPARK_IQCHK=1: debug)
+    } else if (W.xcb3 && c.d_dq8) {   // R22 [dsv4-r22-dmoe8]: x int8 per 32 straight from c.x (no FP8 rounding first)
         const size_t XB3 = expert_bytes(XF_CB3);
         int8_t* hq = c.d_dq8 + (size_t)MAXR * D;
         float* hs = c.d_dq8s + (size_t)MAXR * D / 32;
@@ -12766,6 +12891,8 @@ static void ds_len_upd(Engine* E, int n, int tok, double ms) {   // after a call
     E->ds_lam = E->ds_lam > 0 ? 0.75 * E->ds_lam + 0.25 * r : r;
 }
 int decode_spec(Engine* E, int t, std::vector<int>& out, StepTimes* tm, int cap) {
+    E->ds_last_nd = 0;   // [dsv4-draft-stats] (every plain return below: no draft verified)
+    E->ds_last_lk = false;
     xcone_flush(E, "decode");   // [dsv4-xcall]
     kv_reserve(E, E->pos + MAXR);   // [dsv4-rel4-p2]
     if (!E->dspark) {   // DSpark off (not requested, or switched off at load for lack of VRAM): plain steps
@@ -12876,6 +13003,8 @@ int decode_spec(Engine* E, int t, std::vector<int>& out, StepTimes* tm, int cap)
         return 1;
     }
     E->tm = tm;
+    E->ds_last_nd = nd;   // [dsv4-draft-stats] this pass verifies nd drafts (the drafter's, or the lookup's)
+    E->ds_last_lk = use_lk && nd > 0;
     const int R = nd + 1, s = E->pos;
     E->toks.push_back(t);
     for (int j = 0; j < nd; j++) E->toks.push_back(dd[j]);
@@ -12981,6 +13110,13 @@ int decode_spec(Engine* E, int t, std::vector<int>& out, StepTimes* tm, int cap)
         if (++E->ds_cnt >= 8) ds_judge(E);
     }
     return a + 1;
+}
+
+// [dsv4-draft-stats] the drafts the last decode_spec call verified (0: a plain step); lookup: they were the prompt
+// lookup's (DSV4_LOOKUP), not the drafter's. The accepted ones are the tokens the call returned beyond the first
+int spec_drafted(Engine* E, bool* lookup) {
+    if (lookup) *lookup = E->ds_last_lk;
+    return E->ds_last_nd;
 }
 
 void forward_rows(Engine* E, const int* t, int n, float* out) {

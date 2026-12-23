@@ -11,7 +11,8 @@ multi-turn reuse (cached = prompt_1 + completion_1 - 1), DSML tool calls (OpenAI
 false, time-sliced concurrency (4 requests at once, every reply exact, switches > 0), chunked prefill beside a decode,
 the shared system-part hint, response_format JSON, tool_choice none / required / named, the thinking budget,
 max_tokens caps, /api/stats engine.dsv4 + qetop's DSV4 panel, one-at-a-time with --tier-reset (and the tier reset per
-request).
+request), the draft counters per request (timings draft_n / draft_n_accepted from qe_draft_stats, also for four
+requests served in turns).
 """
 import json
 import os
@@ -69,9 +70,23 @@ def script(prompt_text, thinking):
     return pre + body + C.EOS
 
 
+class FakeDraftStats:
+    """[dsv4-draft-stats] stands in for the library's qe_draft_stats(h, slot, out[5]): a callable that takes the
+    argtypes / restype engine_stats.DraftStats sets on a ctypes function"""
+
+    def __init__(self, f):
+        self.f = f
+
+    def __call__(self, h, slot, out):
+        v = self.f.dst.get(int(slot), [0] * 5)
+        for i in range(5):
+            out[i] = v[i]
+
+
 class FakeL:
     def __init__(self, f):
         self.f = f
+        self.qe_draft_stats = FakeDraftStats(f)
 
     def dsv4_pos(self, h):
         return len(self.f.toks)
@@ -93,6 +108,7 @@ class FakeCLib:
     """dsv4_engine.CLib's interface; the C API's held-sequence / archive bookkeeping in Python"""
     PASS_S = 0.002
     PER_PASS = 2     # tokens per pass (optgram review L9: long passes up to cap)
+    DRAFTS = 5       # [dsv4-draft-stats] drafts a pass verifies (fewer when cap leaves no room)
     TRIM_FAIL = 0    # the next n trims fail and drop the hold (optgram review L9)
     inst = None
 
@@ -108,6 +124,7 @@ class FakeCLib:
                       "end_request": 0, "trim": 0, "set_live": 0}
         self.hints, self.parts, self.samp = [], [], []
         self.follows = []
+        self.dst, self.dslot = {}, -1   # [dsv4-draft-stats] per server slot [steps, drafted, accepted, 0, 0]; the bound slot
         self.lock = threading.Lock()
         self.replies = {}
 
@@ -211,6 +228,9 @@ class FakeCLib:
             if e[2] == jid:
                 e[2] = 0
 
+    def draft_slot(self, slot):   # [dsv4-draft-stats] as dsv4_draft_slot: the steps that follow are this slot's
+        self.dslot = int(slot)
+
     def step(self, cap=32):
         with self.lock:
             self.calls["step"] += 1
@@ -225,7 +245,16 @@ class FakeCLib:
                 seq.append(t)
             self.toks = seq[:-1]
             self.next = out[-1]
+            if self.dslot >= 0:   # (as dsv4_step books a pass: a step, its drafts, the tokens beyond the first)
+                v = self.dst.setdefault(self.dslot, [0] * 5)
+                v[0] += 1
+                v[1] += min(self.DRAFTS, max(1, cap) - 1)
+                v[2] += len(out) - 1
             return out
+
+    def draft_total(self):
+        """(drafted, accepted) over all slots"""
+        return sum(v[1] for v in self.dst.values()), sum(v[2] for v in self.dst.values())
 
     def step_logits(self):
         with self.lock:
@@ -326,6 +355,11 @@ def main():
           and tm.get("predicted_n") == u1["completion_tokens"] and tm.get("prompt_ms", -1) >= 0 and tm.get("predicted_ms", 0) > 0
           and tm.get("predicted_per_second", 0) > 0 and "prompt_per_second" in tm and tm.get("ttft_s", -1) >= 0
           and tm.get("tok_s") == tm.get("predicted_per_second"), tm)
+    # [dsv4-draft-stats] the request's drafts in the timings (llama.cpp's draft_n / draft_n_accepted), read from the
+    # engine's qe_draft_stats: the one request so far = everything the fake booked, on the slot the server named
+    dn, da = f.draft_total()
+    check("timings: draft counters of the request", da > 0 and tm.get("draft_n") == dn and tm.get("draft_n_accepted") == da
+          and da <= dn and da < u1["completion_tokens"], (tm, dn, da, f.dst))
     # 2. multi-turn reuse: turn 2 continues the held sequence (cached = prompt_1 + completion_1 - 1)
     q2 = q + [{"role": "assistant", "content": m["content"]}, {"role": "user", "content": "And of France?"}]
     st, d2 = chat(c, q2, reasoning_effort="none", max_tokens=64, temperature=0)
@@ -433,11 +467,25 @@ def main():
         _, x = chat(c, [{"role": "user", "content": f"Count for request {k}."}], reasoning_effort="none", max_tokens=120,
                     temperature=0)
         res[k] = x
+    dr0 = f.draft_total()   # [dsv4-draft-stats]
     ths = [threading.Thread(target=one, args=(k,)) for k in range(4)]
     for t in ths:
         t.start()
     for t in ths:
         t.join()
+    # [dsv4-draft-stats] four requests served in turns on the one engine sequence: each response carries its own passes'
+    # drafts (the fake emits 2 tokens per pass: 1 accepted draft), and together they are all the fake booked
+    dr1 = f.draft_total()
+    tms = [res[k].get("timings") or {} for k in sorted(res)]
+    # (about half of a reply's tokens are accepted drafts; a few fewer when a turn change re-prefills a token. Booked on
+    # the wrong slot, a request would show none, or several requests' worth)
+    own = all(-8 <= t.get("draft_n_accepted", -99) - res[k]["usage"]["completion_tokens"] / 2 <= 2 and
+              t.get("draft_n", 0) >= t.get("draft_n_accepted", 1) for k, t in zip(sorted(res), tms))
+    check("CONC draft counters per request", len(tms) == 4 and own
+          and sum(t.get("draft_n", 0) for t in tms) == dr1[0] - dr0[0]
+          and sum(t.get("draft_n_accepted", 0) for t in tms) == dr1[1] - dr0[1],
+          ([(t.get("draft_n"), t.get("draft_n_accepted"), res[k]["usage"]["completion_tokens"]) for k, t in zip(sorted(res), tms)],
+           dr0, dr1))
     _, ser = chat(c, [{"role": "user", "content": "Count for request 0."}], reasoning_effort="none", max_tokens=120, temperature=0)
     ok = all(res[k]["choices"][0]["message"]["content"] == ser["choices"][0]["message"]["content"] for k in res)
     check("CONC 4 at once exact", ok and len(res) == 4, [(res[k]["usage"]["completion_tokens"], res[k]["choices"][0]["message"]["content"][-30:]) for k in res])

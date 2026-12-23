@@ -10,7 +10,8 @@
 //    stores the checkpoint's BF16 values as F32: checked to round-trip exactly);
 //  - the derived data the pack used to carry goes into a per-model cache dir (user cache, never a download):
 //    pack.json (expert usage ranks, formats, Engram rows), codebooks.json (constants), engram_hash.bin (from the GGUF
-//    metadata), draft_cb3.bin (the drafter's MXFP4 experts in cb3, converted once); E->o.packed points there.
+//    metadata), draft_cb3-<drafter key>.bin (the drafter's MXFP4 experts in cb3, converted once; [dsv4-dspark-iq]
+//    named after the drafter, dspark_fmt.h); E->o.packed points there.
 // Engram rows stay in the GGUF shards (Q6_K, read with O_DIRECT per token, gm_engram()).
 
 #include <sys/stat.h>
@@ -22,6 +23,7 @@ struct GmState {
     std::vector<std::vector<uint8_t>> owned;    // host buffers behind converted tensors (BF16 router weights)
     const uint8_t* dsp = nullptr;               // dspark.bin mapped (read-only)
     size_t dsp_size = 0;
+    DspSetup ds;                                // [dsv4-dspark-iq] the drafter folder as read at start (dspark_fmt.h dsp_setup)
     int eg_fd[2] = {-1, -1};                    // Engram tables: file and data offset per engram layer (Q6_K rows)
     size_t eg_off[2] = {};
     size_t eg_rows[2] = {};
@@ -75,37 +77,42 @@ static TensorInfo gm_ti(const GgTensor& t) {   // a GGUF tensor as a checkpoint-
     return ti;
 }
 
-// the drafter container (dspark.json + dspark.bin): names as the checkpoint's; returns false when absent
+// the drafter container (dspark.json + dspark.bin, or [dsv4-dspark-iq] --dspark-name's <stem>.json + <stem>.bin):
+// names as the checkpoint's; returns false when absent. [dsv4-dspark-iq] What is read and how was decided by dsp_setup
+// (G.ds, gm_prepare; dspark_fmt.h): routed experts as GGUF i-quants (e.g. dspark-xs2: IQ2_XXS) are registered as they
+// are with --dspark-iq 1 (o.dspark_xf = their format: load_dspark repacks them, moe_draft runs gg_moe_launch_q2);
+// without the flag they stop the start while DSpark is on. With DSpark off nothing about the drafter stops the start
 static bool gm_dspark(Engine* E, GmState& G, std::vector<std::pair<std::string, TensorInfo>>* mx) {
-    const std::string dir = E->o.dspark_dir;
-    const std::string jp = dir + "/dspark.json", bp = dir + "/dspark.bin";
-    if (!gm_exists(jp) || !gm_exists(bp)) return false;
-    Json j = Json::parse(rd_file(jp));
-    const int fd = open(bp.c_str(), O_RDONLY);
-    DCHECK(fd >= 0, "open %s: %s", bp.c_str(), strerror(errno));
+    const DspSetup& S = G.ds;
+    if (!S.use) return false;
+    std::string why;
+    void* m = MAP_FAILED;
+    const int fd = open(S.bp.c_str(), O_RDONLY);
     struct stat sb;
-    DCHECK(fstat(fd, &sb) == 0, "stat %s", bp.c_str());
-    G.dsp_size = (size_t)sb.st_size;
-    void* m = mmap(nullptr, G.dsp_size, PROT_READ, MAP_SHARED, fd, 0);
-    DCHECK(m != MAP_FAILED, "mmap %s", bp.c_str());
-    close(fd);
+    if (fd < 0 || fstat(fd, &sb) != 0) why = std::string("cannot open it: ") + strerror(errno);
+    else if ((size_t)sb.st_size != S.bsize) why = "its size changed while the start read it";
+    else if ((m = mmap(nullptr, S.bsize, PROT_READ, MAP_SHARED, fd, 0)) == MAP_FAILED) why = std::string("mmap: ") + strerror(errno);
+    if (fd >= 0) close(fd);
+    DCHECK(why.empty() || !E->o.dspark, "%s: %s", S.bp.c_str(), why.c_str());
+    if (!why.empty()) {   // (DSpark off: the start goes on without the drafter)
+        logf_("%s\n", dsp_off_warning(S.bp + ": " + why).c_str());
+        return false;
+    }
     G.dsp = (const uint8_t*)m;
-    const Json& ts = j["tensors"];
-    for (size_t i = 0; i < ts.arr.size(); i++) {
-        const Json& t = ts[i];
+    G.dsp_size = S.bsize;
+    if (S.plan.native) {
+        E->o.dspark_xf = (int)gg_expert_fmt((XFmt)S.plan.code[0], (XFmt)S.plan.code[1], (XFmt)S.plan.code[2]);
+        logf_("DSpark drafter %s: routed experts %s / %s / %s run natively (--dspark-iq 1)\n", S.bp.c_str(),
+              S.xs.dt[0].c_str(), S.xs.dt[1].c_str(), S.xs.dt[2].c_str());
+    }
+    for (const DspEntry& e : S.es) {
         TensorInfo ti;
-        ti.dtype = t[1].str;
-        const size_t off = (size_t)t[2].i(), nb = (size_t)t[3].i();
-        DCHECK(off + nb <= G.dsp_size && off + nb >= off, "dspark.bin: %s past the file (partial download?)", t[0].str.c_str());
-        size_t ne = 1;
-        for (size_t k = 0; k < t[4].arr.size(); k++) { ti.shape.push_back(t[4][k].i()); ne *= (size_t)t[4][k].i(); }
-        const size_t want = ti.dtype == "F32" ? ne * 4 : ti.dtype == "BF16" ? ne * 2 : ti.dtype == "Q8_0" ? ne / 32 * 34
-                            : ti.dtype == "MXFP4" ? ne / 32 * 17 : 0;
-        DCHECK(want == nb, "dspark.json: %s %s: %zu bytes for %zu values", t[0].str.c_str(), ti.dtype.c_str(), nb, ne);
-        ti.data = (const char*)G.dsp + off;
-        ti.nbytes = nb;
-        if (ti.dtype == "MXFP4") mx->push_back({t[0].str, ti});
-        else E->stf.put(t[0].str, ti);
+        ti.dtype = e.dtype;
+        ti.shape = e.shape;
+        ti.data = (const char*)G.dsp + e.off;
+        ti.nbytes = (size_t)e.nb;
+        if (ti.dtype == "MXFP4") mx->push_back({e.name, ti});
+        else E->stf.put(e.name, ti);
     }
     return true;
 }
@@ -124,12 +131,18 @@ static void gm_mxfp4_to_fp4(const uint8_t* src, int N, int K, uint8_t* q4, uint8
         }
 }
 
-// the drafter's 3 x 128 experts in cb3 (the pack tool's RTN, dsv4_m23.h m23_quant_mat with 3 bits), once per model
+// the drafter's 3 x 128 experts in cb3 (the pack tool's RTN, dsv4_m23.h m23_quant_mat with 3 bits), once per drafter:
+// [dsv4-dspark-iq] the file is named after the drafter (G.ds.cb3 = draft_cb3-<key>.bin: two drafters of one size no
+// longer share it); the draft_cb3.bin that v2.4.0 made from dspark.* in this folder is taken over, not converted again
 static void gm_draft_cb3(Engine* E, GmState& G, const std::vector<std::pair<std::string, TensorInfo>>& mx,
                          const float* cb3) {
-    const std::string out = G.cache + "/draft_cb3.bin";
+    const std::string out = G.cache + "/" + G.ds.cb3;
     const size_t XB3 = expert_bytes(XF_CB3), tot = (size_t)3 * DS_NE * XB3;
     if (gm_exists(out, tot)) return;
+    if (dsp_cb3_adopt(G.cache, G.ds.stem, G.ds.cb3, tot)) {
+        logf_("drafter experts: %s/draft_cb3.bin (converted by an earlier version) kept as %s\n", G.cache.c_str(), G.ds.cb3.c_str());
+        return;
+    }
     std::map<std::string, const TensorInfo*> by;
     for (auto& p : mx) by[p.first] = &p.second;
     auto t0 = clk::now();
@@ -307,7 +320,7 @@ static void gm_prepare(Engine* E) {
         for (int l = 0; l < NL; l++) DCHECK(cr[l] == ratio_of(l), "--gguf: layer %d compress ratio %lld vs %d", l, (long long)cr[l], ratio_of(l));
     }
     gm_warm(M);   // R24 [dsv4-r24-load] (review r24 L8: after the model checks)
-    // ---- cache dir: per model (file names and sizes of the split set + the drafter's size)
+    // ---- cache dir: per model (file names and sizes of the split set + the size of dspark.bin)
     uint64_t h = 1469598103934665603ull;
     for (const GgFile& f : M.files()) {
         const std::string n = f.path.substr(f.path.rfind('/') + 1);
@@ -319,8 +332,14 @@ static void gm_prepare(Engine* E) {
         while (d.size() > 1 && d.back() == '/') d.pop_back();
         o.dspark_dir = d.substr(0, d.rfind('/')) + "/dspark";
     }
-    struct stat dsb;
-    if (stat((o.dspark_dir + "/dspark.bin").c_str(), &dsb) == 0) h = gm_fnv(h, &dsb.st_size, sizeof dsb.st_size);
+    // [dsv4-dspark-iq] the drafter folder, read once (dspark_fmt.h dsp_setup): the folder key is the one it always was
+    // (the size of dspark.bin when there is one: no cache folder moves, whatever --dspark-name / --dspark-iq say); the
+    // container is --dspark-name's stem, else dspark.* (no directory scan); a drafter that cannot be used stops the
+    // start here, before anything is derived, unless DSpark is off (then: one warning, not registered)
+    G.ds = dsp_setup(h, o.dspark_dir, o.dspark_name, o.dspark_iq, o.dspark, D, INTER, DS_NE);
+    h = G.ds.dir_key;
+    for (const std::string& l : G.ds.log) logf_("%s\n", l.c_str());
+    DCHECK(G.ds.err.empty(), "%s", G.ds.err.c_str());
     if (o.cache_dir.empty()) {
         const char* x = getenv("XDG_CACHE_HOME");
         const char* hm = getenv("HOME");
@@ -453,8 +472,11 @@ static void gm_prepare(Engine* E) {
         logf_("warning: no DSpark drafter in %s (dspark.bin + dspark.json): DSpark off\n", o.dspark_dir.c_str());
         o.dspark = 0;
     }
-    if (have_ds && o.dspark) {
+    if (have_ds && o.dspark && o.dspark_xf) {   // [dsv4-dspark-iq] native i-quant experts: no cb3 conversion, no draft_cb3.bin
+        o.dspark_cb3 = 0;
+    } else if (have_ds && o.dspark) {
         o.dspark_cb3 = 1;   // the drafter's experts always run as cb3 here (converted once from its MXFP4)
+        o.dspark_cb3_name = G.ds.cb3;   // [dsv4-dspark-iq] (read by dspark_bytes and load_dspark)
         float cb3[8];
         Json cbj = Json::parse(GM_CODEBOOKS);
         for (int i = 0; i < 8; i++) cb3[i] = (float)cbj["cb3g128"][i].f();
@@ -463,5 +485,5 @@ static void gm_prepare(Engine* E) {
     o.packed = G.cache;
     o.gguf_dir = o.gguf_model;
     logf_("GGUF model: %s (%zu files), drafter %s, cache %s\n", o.gguf_model.c_str(), M.files().size(),
-          have_ds ? o.dspark_dir.c_str() : "none", G.cache.c_str());
+          have_ds ? G.ds.bp.c_str() : "none", G.cache.c_str());   // [dsv4-dspark-iq] (the .bin read, not only its dir)
 }

@@ -193,12 +193,14 @@ had it), for every model, on both APIs:
 | `predicted_n`, `predicted_ms`, `predicted_per_second` | generated tokens (thinking included), decode wall time, and the rate |
 | `ttft_s` | queue wait + prefill, in seconds (the server side of time to first token) |
 | `tok_s` | the same as `predicted_per_second` (kept for older DeepSeek-V4.1-Flash clients) |
-| `draft_n`, `draft_n_accepted` | speculative drafts proposed and accepted in this request (MTP, DFlash and n-gram lookup together) |
+| `draft_n`, `draft_n_accepted` | speculative drafts proposed and accepted in this request (MTP, DFlash, DSpark and n-gram lookup together) |
 
 The numbers are the ones the server already logs per request (the `[chat]` / `[messages]` line and the `[stats]`
 lines); nothing extra is measured. `draft_n` / `draft_n_accepted` appear only when the engine reports draft counters
-(27B, Flash-Next, Qwen4, Inkling) and the request drafted something; GLM, gpt-oss and DeepSeek-V4.1-Flash leave them
-out. Mean tokens per decode step is not in the block; `[stats] SpecDecoding` in the log has it.
+(27B, Flash-Next, Qwen4, Inkling, DeepSeek-V4.1-Flash with its DSpark drafter) and the request drafted something; GLM
+and gpt-oss leave them out. For DeepSeek-V4.1-Flash `draft_n` counts the drafts a pass verified (after the
+`--dspark-tau` gate), and the numbers are the request's own also when requests are served in turns. Mean tokens per
+decode step is not in the block; `[stats] SpecDecoding` in the log has it.
 
 ### Images
 
