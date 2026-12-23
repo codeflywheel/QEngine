@@ -245,6 +245,10 @@ taken and more requests open than seats: two seats (Flash-Next on 3 cards: four,
 stay for prompts; a reply prefilled there sends its first token and is parked in host memory until a seat frees
 (oldest first; `--park 0` off). A request that does not
 fit the KV pool lets smaller ones start first, until it has waited `--backfill-wait` seconds (30).
+DeepSeek-V4.1-Flash takes its requests in turns (one conversation active); a new prompt's prefill pass stops every
+other stream for its whole length unless `--prefill-band-ms N` is set: the pass then stops at layer boundaries
+(bands of about N ms) and the others decode `--prefill-band-passes` passes each between two bands; the new
+request's first token comes a little later ([DeepSeek-V4.1-Flash settings](models/deepseek-v4.1-flash.md)).
 
 **Agents.** Requests are grouped by the client's session id (Claude Code `metadata.user_id`) and by message history
 (a client without a session id: by system prompt);

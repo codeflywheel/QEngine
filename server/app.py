@@ -2883,6 +2883,10 @@ class Generator:
                 # prompt chunks interleaved with decode steps of the running sequences: small
                 # chunks while others decode (they keep generating), whole ones otherwise
                 cur = prefills[-1]
+                pick = getattr(e, "prefill_pick", None)  # [dsv4-pf-band] a prompt stopped at a band cut goes on first
+                if pick is not None:
+                    ps = pick([j.slot for j in prefills])
+                    cur = next((j for j in prefills if j.slot == ps), cur)
                 busy = any(not j.finished for j in active)
                 # always chunked (the engine prefills in 2048-token chunks anyway): between the
                 # chunks the queue is checked, so a short request can cut in even when nothing
@@ -2932,7 +2936,12 @@ class Generator:
                         else:
                             decode_until = time.time() + (tc * share / (1 - share) if 0 < share < 1 else 0)
                         if turns and share > 0:  # (busy, chunked)
-                            dec_left = max(1, int(getattr(self.args, "slice_passes", 16))) * sum(1 for j in active if not j.finished)
+                            ndec = sum(1 for j in active if not j.finished)
+                            # [dsv4-pf-band] the prompt's pass stopped at a band cut: --prefill-band-passes each, counting
+                            # the pass this iteration runs after the call (the adapter's band_turns)
+                            bt = getattr(e, "band_turns", None)
+                            bt = bt(ndec) if bt is not None else None
+                            dec_left = bt if bt is not None else max(1, int(getattr(self.args, "slice_passes", 16))) * ndec
                     if finished:
                         self.retry_gen += 1  # a prefill ended (in-flight limit, donor done)
                     for cur in finished:
@@ -5411,6 +5420,18 @@ def dsv4_flags(ap):
                    help="DSV4: adaptive top-k at decode (lossy); default 0 = exact routing; also DSV4_DROP_W")
     g.add_argument("--slice-passes", type=int, default=16,
                    help="DSV4: decode passes of one request before the next one in service takes its turn")
+    g.add_argument("--first-slice", choices=("new", "waiting"), default="new",
+                   help="DSV4: who decodes first after a prompt's prefill while other requests are in service. new = the "
+                        "new request (no switch; the others then wait for its --slice-passes slice too); waiting = "
+                        "the requests that got no token during the prefill, one slice each, then the new one (its "
+                        "first token is not later, its second one is)")
+    g.add_argument("--prefill-band-ms", type=int, default=0,
+                   help="DSV4 opt-in, default 0 = off: while other requests can decode, a new prompt's prefill pass stops "
+                        "at layer boundaries and continues in the next call (bands of about this many ms of modelled "
+                        "time; nothing is computed twice), so the decoding streams do not freeze for the whole pass; "
+                        "costs the new request about 0.3 s of first-token time per band boundary")
+    g.add_argument("--prefill-band-passes", type=int, default=4,
+                   help="DSV4, with --prefill-band-ms: decode passes of each request in service between two bands")
     g.add_argument("--no-prefix-share", action="store_true",
                    help="DSV4 off-switch: no shared prompt-prefix entries (by default the system message of a second "
                         "prompt that shares it is kept once and reused by later prompts)")

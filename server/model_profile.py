@@ -424,6 +424,7 @@ FLAGS = {
     "engine_args": Knob({DSV4}), "cache_dir": Knob({DSV4}), "no_dspark": Knob({DSV4}), "archive_gib": Knob({DSV4}),
     "kv_pool_mib": Knob({DSV4}), "route_margin": Knob({DSV4}), "drop_w": Knob({DSV4}), "serial": Knob({DSV4}),
     "max_active": Knob({DSV4}), "tier_reset": Knob({DSV4, GPTOSS}), "no_prefix_share": Knob({DSV4, GPTOSS}),
+    "first_slice": Knob({DSV4}), "prefill_band_ms": Knob({DSV4}), "prefill_band_passes": Knob({DSV4}),
 }
 
 # environment variables of an engine's own namespace: set for another model, they have no effect
