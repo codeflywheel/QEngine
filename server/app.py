@@ -43,6 +43,7 @@ from fastapi.responses import JSONResponse, StreamingResponse
 from agents import Tracker
 from qe_env import env_float, env_int, env_str, ready_line, set_env
 import loop_guard
+import pics_sched
 from content_markers import OUT_MARK, SENT, Markers, escape_out, mark, out_marks, unmark
 from engine import Engine, EngineRefused, SequenceFault, StartRefused, drain_logs
 import engine_stats
@@ -1272,7 +1273,11 @@ class Admission:
         if not q:
             return []
         self.estimate(now)
-        order = sorted(range(len(q)), key=lambda i: q[i].est - (now - q[i].t_enq) * self.aging)
+        # [dsv4-vision] a request whose pictures are still being encoded (the engine's worker thread) is no candidate
+        # yet: nothing below sees it, so it neither starts nor holds another request back; it keeps its age
+        order = sorted(pics_sched.candidates(q, self.e), key=lambda i: q[i].est - (now - q[i].t_enq) * self.aging)
+        if not order:
+            return []
         if not prefills:
             return order
         join = []
@@ -1281,7 +1286,7 @@ class Admission:
             # gains nothing from sharing and admitting it early only claims its KV region ahead); else the cut-in rule
             cap = self.join_cap()
             left = sum(len(j.ids) - max(0, self.e.prefill_pos(j.slot)) for j in prefills)
-            join = [i for i in order if not getattr(q[i].ids, "mm", None) and left + q[i].est <= cap]
+            join = [i for i in order if not self.mm_alone(q[i].ids) and left + q[i].est <= cap]
             if join:
                 return join
         left_of = lambda j: len(j.ids) - max(0, self.e.prefill_pos(j.slot))
@@ -1298,7 +1303,7 @@ class Admission:
             cap = self.join_cap()
             left = sum(left_of(j) for j in prefills)
             # (by size and age only, no main-thread rule: user decision 2026-11-12, every conversation alike)
-            elig = lambda i: not getattr(q[i].ids, "mm", None) and (q[i].est <= self.pre_max or left + q[i].est <= cap)
+            elig = lambda i: not self.mm_alone(q[i].ids) and (q[i].est <= self.pre_max or left + q[i].est <= cap)
             # nothing starves: once the best queued request by the aged order cannot join (too large, images) and has
             # waited backfill_wait, nothing more joins, the prompts in flight drain and it starts next (before: shorts
             # arriving every few seconds kept the batch busy and a 20K prompt or an image turn waited without bound)
@@ -1315,7 +1320,7 @@ class Admission:
             left_long = len(long_.ids) - pos
             if long_.cut_at is not None and pos <= long_.cut_at:
                 return []
-            return [i for i in order if not getattr(q[i].ids, "mm", None) and q[i].est <= self.short and q[i].est < left_long]
+            return [i for i in order if not self.mm_alone(q[i].ids) and q[i].est <= self.short and q[i].est < left_long]
         if len(long_.ids) - pos < self.pre_min:
             return []
         cuts = [j for j in prefills if j is not long_]
@@ -1327,13 +1332,27 @@ class Admission:
             if len(prefills) >= MULTI_MAX:
                 return []
             room = self.join_cap() - long_.round_tok
-            return [i for i in order if not getattr(q[i].ids, "mm", None) and q[i].est <= min(self.pre_max, room)]
+            return [i for i in order if not self.mm_alone(q[i].ids) and q[i].est <= min(self.pre_max, room)]
         # fairness: between cut-in rounds the long prompt advances preempt_min tokens per join-cap batch of cut-in tokens
         # in the last round (a full round: preempt_min; a lone 600-token cut-in: ~1K), so cut-ins take at most
         # join_cap / (join_cap + preempt_min) of the prompt rows (~36 % with the defaults) and the long one finishes
         if long_.cut_at is not None and pos - long_.cut_at < min(self.pre_min, long_.round_tok * self.pre_min / self.join_cap()):
             return []
-        return [i for i in order if not getattr(q[i].ids, "mm", None) and q[i].est <= self.pre_max]
+        return [i for i in order if not self.mm_alone(q[i].ids) and q[i].est <= self.pre_max]
+
+    def pics_ready(self, j):
+        """[dsv4-vision] False while the engine still encodes one of the request's pictures ahead of its start (DSV4:
+        mm_ready; the tower runs on a worker thread, never on this one). Engines without it: always ready."""
+        return pics_sched.pics_ready(self.e, j.ids)
+
+    def mm_alone(self, ids):
+        """A request with images that cannot start beside prompts in flight: its images enter the engine at one start
+        (the Qwen engines' embeddings). [dsv4-vision] An engine that keeps a request's pictures with its slot and
+        time-slices it like any other (capability mm_slices: DSV4) has no such request."""
+        if not getattr(ids, "mm", None):
+            return False
+        has = getattr(self.e, "has", None)  # not every engine class has has() (gpt-oss, GLM, Inkling, test fakes)
+        return not (callable(has) and has("mm_slices"))
 
     def join_cap(self):  # prompt rows in flight that still share one prefill batch (the idle batch + a tail chunk)
         # (the idle batch only where prompts share batches: gpt-oss's idle chunk is one prompt's call, review pfidle M1)
@@ -1521,7 +1540,18 @@ class Generator:
                   "presence_penalty %.2f" % (name, sd["temperature"], sd["top_p"], sd["top_k"], sd["min_p"], sd["presence_penalty"]),
                   flush=True)
         self.vision = None
-        if args.vision:  # before the engine, so that its KV cache planning sees the memory used
+        # [dsv4-vision] DeepSeek-V4.1: the engine runs the vision tower itself (it takes the resized pixels: dsv4_add_image_fp):
+        # no server-side encoder, no torch. --vision 1 goes to the engine (dsv4_engine.engine_args); the pictures' sizes
+        # come from it once it is loaded (self.dsv4_pics, below)
+        self.dsv4_vision = bool(args.vision) and bool(getattr(prof, "is_dsv4", False))
+        self.dsv4_pics = None
+        if self.dsv4_vision:  # (before the engine's long load: the server decodes and resizes the images)
+            try:
+                import PIL  # noqa: F401
+            except ImportError:
+                raise SystemExit("--vision 1: DeepSeek-V4.1 image input needs Pillow (pip install pillow; the Docker image "
+                                 "built with VISION=1 has it)") from None
+        if args.vision and not self.dsv4_vision:  # before the engine, so that its KV cache planning sees the memory used
             from vision import VisionEncoder
             dev = args.vision_device or f"cuda:{len(args.devices.split(',')) - 1}"
             t0 = time.time()
@@ -1562,6 +1592,18 @@ class Generator:
         if self.vision is not None and not self.engine.has("vision"):  # (PP x TP: no image input)
             print(f"--vision ignored: {self.engine.refused.get('vision', 'the engine has no image input')}", flush=True)
             self.vision = None
+        if self.dsv4_vision:  # [dsv4-vision] the geometry the engine read from the tower's container
+            geo = self.engine.vision_geometry() if hasattr(self.engine, "vision_geometry") else None
+            if geo is None:
+                print("--vision ignored: this DSV4 engine library has no image input (dsv4_add_image_fp)", flush=True)
+                self.dsv4_vision = False
+            else:
+                import ds_vision_pre
+                self.dsv4_pics = ds_vision_pre.Pictures(geo, max_bytes=max(1, int(args.max_image_mib)) << 20)
+                self.tmpl.images = True  # image blocks render as the image token's literal (dsv4_chat.encode)
+                print(f"--vision: DeepSeek-V4.1 image input on (the engine runs the vision tower; patch {geo.patch}, "
+                      f"merge {geo.merge}, at most {geo.max_tokens} tokens per image; data: URLs / base64 only, at most "
+                      f"{args.max_image_mib} MiB per image)", flush=True)
         if self.vision is not None and hasattr(self.engine, "driver_gate"):  # [qfn-stress2-lazy] (no-op without qe_drv_gate)
             self.vision.gate = self.engine.driver_gate  # the encoder's launches between engine jobs (vision.py embed)
         if self.vision is not None and getattr(self.vision, "dev", None) is not None and self.vision.dev.type == "cuda":
@@ -1631,7 +1673,7 @@ class Generator:
         # [feature-matrix] what the loaded engine can do: start-up lines for flags / variables that need a capability
         # it lacks, and the request parameters it does not support (model_profile.FLAGS / ENV / PARAMS)
         self.caps = engine_caps(self.engine, prof.family, grammar=self.grammars is not None, force=self.can_force,
-                                vision=self.vision is not None, tool_tier=self.tool_tier is not None)
+                                vision=self.vision is not None or self.dsv4_vision, tool_tier=self.tool_tier is not None)
         for line in ignored_settings(prof.family, getattr(args, "given", None), getattr(args, "env0", None),
                                      caps=self.caps, args=args):
             print(line, flush=True)
@@ -1658,6 +1700,7 @@ class Generator:
         from metrics import Metrics
         stats = os.path.expanduser(args.stats_file)
         self.metrics = Metrics(stats, args.served_name)
+        pics_sched.wire_live_stats(self.engine, self.metrics)  # [dsv4-vision] the encode worker's numbers: read when asked
         # main agent thread detection (server/agents.py) and the scheduler's counters, both in /api/stats
         self.agents = Tracker(override=getattr(args, "main_agent_re", None))
         self.sched = {"pauses": 0, "backfills": 0}
@@ -1690,6 +1733,7 @@ class Generator:
             print(f"graph warm-up: {self.engine.warmup(greedy=self.sampling_defaults[True]['temperature'] <= 0):.1f}s", flush=True)
         self.engine.set_concurrent(True)
         self.cv = threading.Condition()
+        pics_sched.wire_wake(self.engine, self.cv)  # [dsv4-vision] the encode worker finished a picture: a queued request may start
         self.queue = []
         self.stopping = False  # SIGTERM / SIGINT: requests end with an error event (stop_requests)
         self.ctrl = []  # (fn, done event) run by the scheduler thread when nothing is generating
@@ -1858,13 +1902,15 @@ class Generator:
             for p in c:
                 if p.get("type") != "image":
                     parts.append(p)
-                elif self.vision is not None:
+                elif self.vision is not None or self.dsv4_vision:  # ([dsv4-vision] DSV4 keeps the part too)
                     images.append(p["_src"])
-                    parts.append({"type": "image"})
+                    # ("_i": DSV4's renderer reports the order it wrote the images in; the jinja templates ignore it)
+                    parts.append({"type": "image", "_i": len(images) - 1} if self.dsv4_vision else {"type": "image"})
                 else:
                     parts.append({"type": "text", "text": "[image omitted: this server runs without vision]"})
             m["content"] = parts
         plain, kw0 = messages, dict(kw)  # (a note that would not fit: the turn goes without it, below)
+        img_order = []  # [dsv4-vision] DSV4: the request's image indices in the order the renderer wrote them (build())
         if guard and self.args.loop_guard_note and not guard["human"]:  # the repeated results tell it it is looping
             messages, guard["note"] = loop_guard.add_note(messages, guard["turns"], guard["distinct"])
 
@@ -1916,7 +1962,10 @@ class Generator:
             elif getattr(self.profile, "is_dsv4", False):
                 # DeepSeek-V4.1 (dsv4_chat): enable_thinking ends the prompt with <think> or </think>; the loop guard's
                 # thinking turn renders the same messages with thinking on
-                text = self.tmpl.render(r_msgs, r_tools, **kw)
+                if images and self.dsv4_vision:  # [dsv4-vision] + the order its image literals stand in (finish())
+                    text, img_order[:] = self.tmpl.render_images(r_msgs, r_tools, **kw)
+                else:
+                    text = self.tmpl.render(r_msgs, r_tools, **kw)
                 if guard and guard_think and getattr(self.args, "loop_guard_think", 0) > 0 and kw.get("enable_thinking") is False \
                         and self.can_force and text.endswith("</think>"):
                     # (the same non-thinking render, so the cached prefix holds: only the generation prompt opens <think>;
@@ -1976,7 +2025,22 @@ class Generator:
                     except ValueError:
                         pass
             ids.label, ids.agent, ids.guard = label, info, guard
-            if images:
+            if images and self.dsv4_vision:
+                # [dsv4-vision] DeepSeek-V4.1: no embeddings here (the engine runs the tower). Each placeholder (one
+                # image token) becomes its picture's span, and the resized pixels go to the engine as
+                # ids.mm = [(start, width, height, rgb, fingerprint), ...] (dsv4_engine registers them: dsv4_add_image_fp).
+                # Sources are data: URLs / base64 only; whatever is wrong with an image is the request's fault (400)
+                t0 = time.time()
+                try:  # (img_order: tool results are rendered in the order of their calls, not of the messages)
+                    exp, mm = self.dsv4_pics.build(images, ids, order=list(img_order))
+                except ValueError as ex:  # ds_vision_pre.ImageError: a URL, undecodable, too large, a count mismatch
+                    raise InputError(str(ex)) from ex
+                n0, hint = len(ids), ids.hint
+                ids = Ids(exp)
+                ids.hint, ids.mm, ids.label, ids.agent, ids.guard = hint, mm, label, info, guard
+                ids.img = (len(images), len(ids) - n0 + len(images))
+                print(f"{len(images)} image(s): {ids.img[1]} image tokens, prepared in {time.time() - t0:.2f}s", flush=True)
+            elif images:
                 from vision import VisionUnavailable, load_image_bytes
                 t0 = time.time()
                 try:
@@ -2358,10 +2422,14 @@ class Generator:
         job = Job(self, ids, p, on_text, cancelled, affinity)
         img = getattr(ids, "img", (0, 0))
         self.metrics.queued(job, getattr(ids, "label", "") or "chat", img[0], img[1])
-        with self.cv:
-            self.queue.append(job)
-            self.cv.notify()
-        job.done.wait()
+        # [dsv4-vision] the request's new pictures go to the engine's encode worker now, while it waits in the queue
+        # (the scheduler starts it when they are done: pick_next); released however the request ends, so a client
+        # that leaves while it is queued takes its waiting encodes with it (pics_sched.held)
+        with pics_sched.held(self.engine, ids):
+            with self.cv:
+                self.queue.append(job)
+                self.cv.notify()
+            job.done.wait()
         if job.error:
             raise job.error
         if getattr(job, "shut", False):
@@ -4698,7 +4766,7 @@ def build_app(gen: Generator, args):
     @app.get("/v1/models")
     async def models():
         return {"object": "list", "data": [{"id": model_name, "object": "model", "owned_by": "qengine",
-                                            "input_modalities": ["text", "image"] if gen.vision is not None else ["text"],
+                                            "input_modalities": ["text", "image"] if gen.vision is not None or gen.dsv4_vision else ["text"],
                                             **limits()}]}
 
     @app.get("/props")
@@ -4711,7 +4779,7 @@ def build_app(gen: Generator, args):
         dyn = {"slots_active": sd.get("active"), "slots_peak": sd.get("peak")} if sd else {}
         return {"model_alias": model_name, "total_slots": lim["max_num_seqs"], **dyn,
                 "default_generation_settings": {"n_ctx": lim["max_model_len"]},
-                "modalities": {"vision": gen.vision is not None},
+                "modalities": {"vision": gen.vision is not None or gen.dsv4_vision},
                 "metrics_port": args.metrics_port, **lim}   # live monitoring port (/api/stats), 0 = off
 
     # ---------------- OpenAI chat completions ----------------
@@ -5317,6 +5385,15 @@ def dsv4_flags(ap):
     g.add_argument("--engine-args", default="", help="DSV4: extra engine flags (--dspark-dir, --profile, --cpu-threads ...)")
     g.add_argument("--cache-dir", default=None, help="DSV4: the engine's cache directory")
     g.add_argument("--no-dspark", action="store_true", help="DSV4 off-switch: plain decode without the DSpark drafter")
+    # [dsv4-vision] image input (with --vision 1; the engine runs the vision tower, no torch)
+    g.add_argument("--vision-dir", default=None,
+                   help="DSV4 with --vision 1: the vision tower's container (vision.bin + vision.json); default: the "
+                        "directory `vision` next to the model directory")
+    g.add_argument("--vision-resident", type=int, default=1,
+                   help="DSV4 with --vision 1: 1 (default) keeps the tower's weights on a GPU (~1 GB of VRAM); 0 keeps them in "
+                        "pinned host RAM and streams them for every image (less VRAM, a slower encode)")
+    g.add_argument("--max-image-mib", type=int, default=64,
+                   help="DSV4 with --vision 1: an encoded image larger than this is refused (HTTP 400)")
     g.add_argument("--archive-gib", type=float, default=32.0,
                    help="DSV4: host RAM for idle conversations (their KV state, LRU; it shrinks when MemAvailable runs low); "
                         "0 = off: a different conversation drops the held one")

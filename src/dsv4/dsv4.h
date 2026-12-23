@@ -12,6 +12,8 @@
 #include <cuda_runtime.h>
 #include <cublas_v2.h>
 
+#include "dsv4_vision_plan.h"   // [dsv4-vision] the image input's host rules (CPU only)
+
 #include <atomic>
 #include <cassert>
 #include <cstdint>
@@ -231,6 +233,15 @@ struct Options {
     bool ram_reserve_off = false;  // issue #11 rule (no env writes): the re-exec'd load ignores DSV4_RAM_RESERVE_GIB
     int xsplit = 1;              // R9: every layer's resident FP4 experts spread over the 3 cards (traffic-balanced per
                                  // layer); peers get x / ids / weights and push their choice rows back (LL12); bit-identical
+    // [dsv4-vision] image input (off by default: nothing of it is read or allocated). The vision tower runs in the
+    // engine (dsv4_vision.cuh); its container is vision_dir/vision.{bin,json}
+    int vision = 0;              // 1 = load the tower and the image routing bias; pictures enter through set_images
+    std::string vision_dir;      // default <gguf_model>/../vision
+    int vision_resident = 1;     // the tower's weights stay on its card; 0 = in pinned host RAM, streamed through two
+                                 // slots for every picture (less VRAM, a slower encode)
+    int vision_card = -1;        // the tower's card; -1 = the one with the most headroom at the load
+    int vision_cache_mib = 256;  // encoder outputs kept by picture fingerprint (0 = none)
+    int vision_pin_mib = 512;    // rows of pictures encoded ahead, held for their requests until released (0 = none held)
 };
 struct StepTimes {               // decode step split (ms), summed over layers
     double total = 0, gpu_attn = 0, wait_route = 0, cpu = 0, tail = 0, head = 0, engram = 0;
@@ -357,6 +368,33 @@ void set_sampling(Engine* E, float temperature, float top_p, int top_k, float mi
 // later pass uses it. A change cancels a step graph captured ahead. The caller keys its cached sequences by it.
 std::string set_steer_vectors(Engine* E, const float* w, int nvec);
 void set_steer(Engine* E, int vec, int mode, int lo, int hi, float scale);
+// [dsv4-vision] image input (Options::vision). vision_geo: the tower's geometry, nullptr when image input is off.
+// vision_encode: the picture (rgb = height x width x 3 bytes, both sides multiples of the patch size) -> out: its
+// grid, its fingerprint and the tower's rows (from the encoder cache when it holds them; out->start is the caller's);
+// "" = done, else the reason (*code: 1 = image input off, 2 = the picture is refused, 3 = the encode failed or its
+// rows are not finite). fp: the caller's fingerprint of these pixels (dsv4vis::img_fp), null = computed here. rgb
+// null (with fp): no pixels: out gets the grid and the fingerprint, and the rows only when the cache holds them
+// (enough for a reuse probe). The engine may hold any sequence meanwhile: an encode uses the tower's own memory only.
+// vision_encode with pixels is the one call here that another thread may make while the thread that drives the engine
+// runs any other call (ahead = true: the encode ahead of a prompt): it touches the tower (its own lock, memory,
+// streams and cuBLAS handle) and the encoder cache (locked), nothing of the sequence. One encode per picture: a
+// second asker of the same pixels waits for the first one's rows. ahead also holds the rows (*held = true) until
+// vision_release of the same fingerprint, so the prompt that carries the picture finds them whatever the cache kept
+// meanwhile; *held = false: the bound of Options::vision_pin_mib is reached and the rows live by the cache's rules.
+// vision_release: any thread; false = nothing was held under that fingerprint. vision_counts: encodes run ahead;
+// calls of the engine's thread that had to run the tower or wait for it (the fallback), and their time; pictures and
+// MB held now.
+// set_images: the pictures of the sequence the engine holds or is fed next (ascending spans by prompt position, rows
+// set); the prefill of a span's positions takes the pictures' rows instead of the embedding table's, routes them with
+// the image bias and leaves them out of the Engram. They belong to the sequence: reset() drops them, a sequence that
+// comes back (seq_load / seq_unpark) needs its own set again (the caller keys its cached sequences by them).
+const dsv4vis::Geo* vision_geo(Engine* E);
+std::string vision_encode(Engine* E, int width, int height, const uint8_t* rgb, const dsv4vis::ImgFp* fp, dsv4vis::Pic* out,
+                          int* code, bool ahead = false, bool* held = nullptr);
+bool vision_release(Engine* E, const dsv4vis::ImgFp& fp);
+void vision_counts(Engine* E, long* ahead, long* inline_n, double* inline_ms, long* held = nullptr, double* held_mb = nullptr);
+void set_images(Engine* E, const std::vector<dsv4vis::Pic>& pics);
+void vision_info(Engine* E, long* encodes, long* hits, double* cache_mb, double* ms);
 void destroy(Engine* E);
 void print_memory(Engine* E);
 

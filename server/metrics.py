@@ -51,6 +51,7 @@ class Metrics:
         self.last_done = collections.deque(maxlen=12)
         self.ended = collections.deque()  # (t, frozen job view) of requests finished in the last 10 s
         self.engine = {}
+        self.live = None  # engine values read when the stats are asked for (set_engine_live)
         self.gpus = []
         self.step_ms = collections.deque(maxlen=200)
         self._energy = {}
@@ -168,6 +169,36 @@ class Metrics:
         with self.lock:
             self.engine = info
 
+    def set_engine_live(self, fn):
+        """Parts of the engine block that change between the scheduler's passes. The block is a snapshot the scheduler
+        takes while it has work (engine_snapshot); an idle scheduler takes none, so anything other threads change
+        meanwhile would read as it was at the last pass, for as long as the server stays idle (found with the DSV4
+        vision worker: a queue and held rows long gone still showed). fn() -> {path: value}, path a tuple of keys into
+        the block, e.g. ("dsv4", "vision"); called on the thread that asks for the stats, so it must be safe there. A
+        value of None, or a failing fn, leaves the snapshot's value."""
+        self.live = fn
+
+    def _engine_now(self, engine, live):
+        """the engine block with the live parts laid over it (the stored snapshot is not changed)"""
+        if live is None:
+            return engine
+        try:
+            over = live() or {}
+        except Exception:
+            return engine
+        out = engine
+        for path, value in over.items():
+            if value is None or not path:
+                continue
+            if out is engine:
+                out = dict(engine)
+            d = out
+            for k in path[:-1]:
+                d[k] = dict(d[k]) if isinstance(d.get(k), dict) else {}
+                d = d[k]
+            d[path[-1]] = value
+        return out
+
     # ------------------------------------------------------------ background: NVML + buckets
     def _loop(self):
         nv = None
@@ -259,7 +290,8 @@ class Metrics:
             while self.ended and self.ended[0][0] < now - 10:
                 self.ended.popleft()
             sm = sorted(self.step_ms)
-            return {
+            engine, live = self.engine, self.live
+            res = {
                 "name": self.name, "time": now, "runs": self.runs, "first_start": self.first_start,
                 "rate": {"tok_s_1": self._rate(1, now), "tok_s_10": self._rate(10, now),
                          "tok_s_60": self._rate(60, now),
@@ -267,8 +299,10 @@ class Metrics:
                          "tokens_per_step": s["gen_tokens"] / s["seq_steps"] if s["seq_steps"] else 0},
                 "jobs": jobs, "ended": [x for _, x in self.ended], "recent": list(self.last_done)[::-1],
                 "session": s, "global": g, "records": dict(self.records), "session_records": dict(self.srec),
-                "engine": self.engine, "gpus": self.gpus, "history": list(self.hist)[-300:],
+                "engine": engine, "gpus": self.gpus, "history": list(self.hist)[-300:],
             }
+        res["engine"] = self._engine_now(engine, live)  # (outside the lock: the live source takes its own)
+        return res
 
     def save(self):
         try:

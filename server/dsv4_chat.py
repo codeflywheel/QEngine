@@ -4,7 +4,8 @@ Own implementation of the format DeepSeek documents for V4.1 (the model reposito
 <｜User｜> ... <｜Assistant｜> (reasoning</think>)answer<｜end▁of▁sentence｜>; thinking mode ends the prompt with
 <think> and starts with a numeric reasoning-effort line; chat mode ends it with </think>; tool results are
 <tool_result> blocks of a user turn; tool calls are "<｜DSML｜ calls>" blocks; the tool schemas sit in the system turn;
-earlier turns lose their reasoning unless tools are given. Text only (no image blocks, no internal task tokens).
+earlier turns lose their reasoning unless tools are given. Text; with images=True (the server runs with image input) an
+image block renders as the <｜deepseek_image｜> literal, as the model's template does; no internal task tokens.
 Checked against the model repository's golden cases (tools/dsv4/chat_golden.py).
 """
 import json
@@ -14,6 +15,8 @@ BOS, EOS = "<｜begin▁of▁sentence｜>", "<｜end▁of▁sentence｜>"
 SYS, USER, ASST = "<｜System｜>", "<｜User｜>", "<｜Assistant｜>"
 THINK, ETHINK = "<think>", "</think>"
 DSML = "｜DSML｜"
+IMG = "<｜deepseek_image｜>"   # [dsv4-vision] an image block's literal: the tokenizer's image token (the server expands its span)
+IMAGE_BLOCKS = ("image", "image_url")
 EFFORTS = {"low": 50, "high": 75, "max": 100, "medium": 75, "xhigh": 100}
 DEFAULT_EFFORT = 75
 
@@ -90,8 +93,9 @@ def _tool_schemas(tools):
     return "\n".join(out)
 
 
-def _text(content):
-    """Text of a message content (a string, or a list of text blocks joined by blank lines)."""
+def _text(content, images=False, order=None):
+    """Text of a message content (a string, or a list of text blocks joined by blank lines; images: image blocks as
+    the image token's literal; order: a list that gets each written image block's "_i")."""
     if content is None:
         return ""
     if isinstance(content, str):
@@ -100,6 +104,10 @@ def _text(content):
     for b in content:
         if isinstance(b, dict) and b.get("type") == "text":
             parts.append(b.get("text") or "")
+        elif images and isinstance(b, dict) and b.get("type") in IMAGE_BLOCKS:
+            parts.append(IMG)   # [dsv4-vision]
+            if order is not None:
+                order.append(b.get("_i"))
         elif isinstance(b, dict):
             parts.append(f"[Unsupported {b.get('type')}]")
     return "\n\n".join(parts)
@@ -180,8 +188,13 @@ def _last_user(ms):
     return -1
 
 
-def encode(messages, tools=None, thinking=True, effort=None, drop_thinking=True, bos=True):
-    """The prompt text for OpenAI-style messages (tools: OpenAI tool list, attached to the first message)."""
+def encode(messages, tools=None, thinking=True, effort=None, drop_thinking=True, bos=True, images=False, image_order=None):
+    """The prompt text for OpenAI-style messages (tools: OpenAI tool list, attached to the first message). images
+    [dsv4-vision]: image blocks (type image / image_url) render as the image token's literal, one per image, joined
+    with the text blocks by blank lines, in the content list of any role (the model's template); False (the default):
+    as before, "[Unsupported image]". image_order: a list that gets, per literal written and in the prompt's order, the
+    block's "_i" (the caller's index of that image: tool results are written in the order of their calls, which may
+    not be the order of the messages)."""
     ms = [dict(m) for m in messages]
     if tools:   # the schemas go into the system turn (an empty one when the request has none)
         if not ms or ms[0].get("role") != "system":
@@ -206,7 +219,7 @@ def encode(messages, tools=None, thinking=True, effort=None, drop_thinking=True,
         if role == "system":
             if i > 0:
                 s += SYS
-            s += _text(m.get("content"))
+            s += _text(m.get("content"), images, image_order)
             if m.get("tools"):
                 s += "\n\n" + TOOLS_TEXT.format(schemas=_tool_schemas(m["tools"]))
             if m.get("response_format"):
@@ -220,7 +233,11 @@ def encode(messages, tools=None, thinking=True, effort=None, drop_thinking=True,
                 if t == "text":
                     parts.append(b.get("text") or "")
                 elif t == "tool_result":
-                    parts.append("<tool_result>" + _text(b.get("content")) + "</tool_result>")
+                    parts.append("<tool_result>" + _text(b.get("content"), images, image_order) + "</tool_result>")
+                elif images and t in IMAGE_BLOCKS:
+                    parts.append(IMG)   # [dsv4-vision]
+                    if image_order is not None:
+                        image_order.append(b.get("_i"))
                 else:
                     parts.append(f"[Unsupported {t}]")
             s += "\n\n".join(parts)
@@ -228,12 +245,12 @@ def encode(messages, tools=None, thinking=True, effort=None, drop_thinking=True,
             think = ""
             if thinking and (not drop or i > lu):
                 think = (m.get("reasoning_content") or "") + ETHINK
-            s += think + (_text(m.get("content")) if m.get("content") else "") + \
+            s += think + (_text(m.get("content"), images, image_order) if m.get("content") else "") + \
                 (_calls_dsml(m["tool_calls"]) if m.get("tool_calls") else "")
             if not m.get("wo_eos"):
                 s += EOS
         elif role == "latest_reminder":
-            s += "<｜latest_reminder｜>" + _text(m.get("content"))
+            s += "<｜latest_reminder｜>" + _text(m.get("content"), images, image_order)
         else:
             raise ValueError(f"unknown role {role!r}")
         nxt = ms[i + 1]["role"] if i + 1 < len(ms) else None

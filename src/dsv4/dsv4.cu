@@ -47,6 +47,8 @@
 #include "gguf_reader.h"
 #include "dspark_fmt.h"   // [dsv4-dspark-iq]
 #include "dspark_iqchk.h" // [dsv4-dspark-iq] DSV4_DSPARK_IQCHK (debug)
+#include "dsv4_vision.cuh"         // [dsv4-vision] the vision tower (dsv4_vision.cu)
+#include "dsv4_vision_store.h"   // [dsv4-vision] its container
 #include <cuda_profiler_api.h>
 #include <nvtx3/nvToolsExt.h>
 
@@ -169,6 +171,7 @@ struct Layer {
     float* i_knorm = nullptr;
     const bf16* gate_w = nullptr;
     float* gate_b = nullptr;
+    float* gate_b_vl = nullptr;               // [dsv4-vision] the router's bias for image rows (the checkpoint's gate.bias_vl); null = image input off
     float* e_qk = nullptr;
     bf16* kvw = nullptr;                      // window KV: [ARING][512] ring (row p & kmask) or [maxctx][512] (DSV4_NOKVRING=1)
     int kmask = -1;                           // [dsv4-rel2-p1] ARING - 1 with the ring, -1 = absolute rows
@@ -403,6 +406,7 @@ struct Card {
     float* part = nullptr;    // attention split partials
     bf16* d_embrow = nullptr;
     uint8_t* d_egrows = nullptr;
+    uint8_t* d_egmask = nullptr;   // [dsv4-vision] [chunk] 1 = an image row: no Engram contribution (image input on only)
     int* d_egoff = nullptr;
     uint8_t* d_egbits = nullptr;
     float* d_cb = nullptr;    // codebooks: cb3 [8], cb2 [4], eg2 [4], eg3 [8], eg4 [16]
@@ -1129,6 +1133,25 @@ public:
     int mb_host = 0;                  // decode thread: the batch whose host views are in (0 / 1)
     bool pipe_pass = false;           // review r19 L8: the forward running now is a pipelined pass (decode thread)
     std::vector<int> toks;
+    // [dsv4-vision] image input (Options::vision; everything below stays null / empty without it). images: the
+    // pictures of the sequence (set_images: ascending spans by position, their rows from the tower); a prefill takes
+    // a span position's embedding row from them (image_row_at), routes the span's rows with gate_b_vl and masks them in
+    // the Engram. Empty = a text sequence: every path below is the text path, untouched.
+    dsv4vis::Tower* vit = nullptr;
+    dsv4vis::EncCache* vcache = nullptr;         // encoder outputs by picture fingerprint
+    dsv4vis::EncOnce* venc = nullptr;            // one encode per picture, whichever thread asks (vision_encode)
+    dsv4vis::EncPins* vpins = nullptr;           // rows encoded ahead, held for their requests (vision_release)
+    // encodes run ahead of a prompt (vision_encode ahead: another thread) / inside a call of the thread that drives the
+    // engine (it found neither the rows nor a finished encode: it ran the tower or waited for it), and that thread's time
+    std::atomic<long> vis_ahead{0}, vis_inline{0};
+    std::atomic<double> vis_inline_ms{0};
+    std::vector<dsv4vis::Pic> images;
+    std::vector<dsv4vis::RouteLaunch> vl_rg;     // the router launches of the prefill layer pass running now (empty: a text chunk)
+    bool fwd_vl = false;                         // the pass running now is a prefill pass of <= MAXR rows, all image rows
+    int vd_seq = 0;                              // DSV4_VISDUMP: prefill calls of sequences with pictures so far, and
+    std::string vd_pre;                          // the current one's folder ("prefill_<k>/")
+    uint8_t* h_egmask = nullptr;                 // pinned [2][egmask_cap]: the Engram image mask of a chunk, per Engram layer
+    int egmask_cap = 0;
     int tail_n[4] = {};          // ratio-2 compressor tail rows (0 / 1) per source
     int tc[4] = {};              // compressed rows per source
     // [dsv4-rel4-p2] compressed K/V pool (per source: pages of KVPG rows, the same page ids on every card). The active
@@ -1710,8 +1733,9 @@ static std::string rd_file(const std::string& p) {
 // R9 VRAM audit: bytes allocated per card and category (g_mtag set by the loader)
 static const char* MTAG[] = {"context/other", "workspaces (prefill + decode)", "compressed KV / index caches", "layer weights",
                              "attention shares", "window KV", "head", "DSpark drafter", "expert slots", "exchange rings",
-                             "slot tables / small"};
-constexpr int NMTAG = 11;
+                             "slot tables / small", "vision tower"};
+constexpr int NMTAG = 12;
+constexpr int MT_VISION = 11;   // [dsv4-vision] (listed only when a tower is loaded)
 static int g_mtag = 0;
 static double g_mb[3][NMTAG] = {};
 static void* dmalloc(size_t b) {
@@ -2480,6 +2504,11 @@ static void load_hash(Engine* E) {
 static void eg_hash(const Engine* E, const std::vector<int>& toks, int i, int li, int64_t* out) {
     const HashTabs& H = E->hash;
     int64_t tk[4];
+    // [dsv4-vision] a sequence with pictures: the look-back stops at an image row (and reads no map entry for it), so
+    // no n-gram spans a picture; the image rows' own hashes are of pad ids only (their gate is masked, engram()).
+    // Without pictures: the plain rule
+    if (!E->images.empty()) dsv4vis::eg_lookback(dsv4vis::EgCut{H.tmap.data(), V, H.pad}, toks.data(), i, E->images, tk);
+    else
     for (int sh = 0; sh < 4; sh++) tk[sh] = i - sh >= 0 ? (int64_t)H.tmap[toks[i - sh]] : H.pad;
     int64_t roll = tk[0] * H.mult[li][0];
     for (int k = 1; k < 4; k++) {
@@ -2880,6 +2909,9 @@ static void xzero(Engine* E, void* p, size_t b) {
 // the embedding row of token t as bf16 (the checkpoint's BF16 as is; [dsv4-rel-q8] a GGUF Q8_0 row decoded: int8 x fp16
 // rounded once to bf16, as the prefill GEMM's weights)
 static void emb_row(const Engine* E, int t, bf16* dst) {
+    // [dsv4-vision] an id outside the vocabulary never indexes the table (the C API refuses such a prompt; a zero row
+    // here, not a read past the table)
+    if (!dsv4vis::tok_ok(t, V)) { memset((void*)dst, 0, (size_t)D * 2); return; }
     if (!E->embed_q) { memcpy(dst, E->embed + (size_t)t * D, (size_t)D * 2); return; }
     const uint8_t* r = E->embed_q + (size_t)t * (D / 32) * 34;
     for (int b = 0; b < D / 32; b++) {
@@ -2891,6 +2923,19 @@ static void emb_row(const Engine* E, int t, bf16* dst) {
         const int8_t* q = (const int8_t*)(r + b * 34 + 2);
         for (int j = 0; j < 32; j++) dst[b * 32 + j] = __float2bfloat16(d * (float)q[j]);
     }
+}
+// [dsv4-vision] the embedding row of position pos when a picture's span covers it: an aligner row of the picture or
+// one of the three learned marker rows ([D] BF16 bits) -> dst, true; false = a text position (the caller reads the
+// table). Reads E->images only: safe on the embedding threads
+static bool image_row_at(const Engine* E, int pos, bf16* dst) {
+    if (E->images.empty() || E->vit == nullptr) return false;
+    const int i = dsv4vis::span_at(E->images, pos);
+    if (i < 0) return false;
+    const dsv4vis::Pic& p = E->images[i];
+    const int kind = dsv4vis::row_kind(dsv4vis::Span{p.start, p.n_h, p.n_w}, pos);
+    const uint16_t* src = kind >= 0 ? p.rows->data() + (size_t)kind * D : E->vit->marker(kind);
+    memcpy((void*)dst, src, (size_t)D * 2);
+    return true;
 }
 // [dsv4-pf3-lazy] cuBLAS loads its kernels lazily (CUDA lazy loading): the first prefill of a process loaded them
 // (~54 ms; ~1.2 s when another thread held the mmap lock, e.g. a reader of /proc/PID/smaps_rollup). The prefill's cuBLAS
@@ -3621,6 +3666,7 @@ Engine* create(const Options& opt) {
         c.part = (float*)dmalloc((size_t)MAXR * NH * 32 * (HD + 2) * 4);
         if (k == 0) c.d_embrow = (bf16*)dmalloc(C * D * 2);
         c.d_egrows = (uint8_t*)dmalloc((size_t)1024 * EG_ROWS * 264 + 16);   // +16: k_eg_decode reads 1 byte past a row
+        if (o.vision) c.d_egmask = (uint8_t*)dmalloc(C + 16);   // [dsv4-vision]
         c.d_egoff = (int*)dmalloc((size_t)1024 * EG_ROWS * 4);
         c.d_egbits = (uint8_t*)dmalloc((size_t)1024 * EG_ROWS);
         c.d_cb = (float*)dmalloc(5 * 16 * 4);
@@ -3676,6 +3722,58 @@ Engine* create(const Options& opt) {
         DCK(cudaFuncSetAttribute(k_attn_tc2, cudaFuncAttributeMaxDynamicSharedMemorySize, TC2_SMEM));   // [dsv4-pf-attn2]
     }
     ldtl("cards (streams, cuBLAS, workspaces)");   // R24 [dsv4-r24-load] load timeline
+    // [dsv4-vision] the vision tower. All the device memory it will ever use (its weights when resident, the work
+    // buffers of the largest picture, its cuBLAS handle) is taken HERE, before the layer split and the expert pools
+    // read what is free on each card: the plan below counts it like any other fixed buffer, and an encode later
+    // allocates nothing and borrows no expert slot. Its card: --vision-card, else the one with the most headroom now
+    // (free memory minus what the split below still charges that card apart from layers: the head, the drafter)
+    if (o.vision) {
+        if (E->o.vision_dir.empty()) {
+            std::string d = !o.gguf_model.empty() ? o.gguf_model : o.ckpt;
+            while (d.size() > 1 && d.back() == '/') d.pop_back();
+            E->o.vision_dir = d.substr(0, d.rfind('/')) + "/vision";
+        }
+        dsv4vis::VisionStore vs;
+        std::string verr;
+        DCHECK(vs.open(o.vision_dir, verr), "--vision: %s (the tower's container: --vision-dir DIR with vision.bin + vision.json)",
+               verr.c_str());
+        const dsv4vis::Geo vg = vs.geo();
+        DCHECK(vg.out == D, "--vision: the tower's rows are %d wide, the model's %d", vg.out, D);
+        DCHECK(vg.image_token < V, "--vision: image token %d outside the vocabulary", vg.image_token);
+        DCHECK(dsv4vis::Tower::covers(vg).empty(), "--vision: %s", dsv4vis::Tower::covers(vg).c_str());
+        const bool vres = o.vision_resident != 0;
+        const size_t vneed = dsv4vis::Tower::device_bytes(vg, vres);
+        int vk = o.vision_card;
+        std::vector<double> vfree(NC);
+        double vbest = -1e30;
+        for (int k = 0; k < NC; k++) {
+            DCK(cudaSetDevice(E->cards[k].dev));
+            size_t fr, tot;
+            DCK(cudaMemGetInfo(&fr, &tot));
+            vfree[k] = (double)fr - (k == NC - 1 ? (double)MAXR * V * 4 : 0) -
+                       (E->hsplit ? (double)V * D * 2 / NC : k == NC - 1 ? (double)V * D * 2 : 0) -
+                       (k == NC - 1 && o.dspark ? dspark_bytes(o) : 0);
+            if ((o.vision_card < 0 || o.vision_card >= NC) && vfree[k] > vbest) vbest = vfree[k], vk = k;
+        }
+        E->vit = new dsv4vis::Tower();
+        const auto tv0 = clk::now();
+        DCHECK(E->vit->load(vs, E->cards[vk].dev, vres, verr), "--vision: %s", verr.c_str());
+        g_mb[vk][MT_VISION] += (double)E->vit->vram();
+        E->vcache = new dsv4vis::EncCache((size_t)std::max(0, o.vision_cache_mib) << 20);
+        E->venc = new dsv4vis::EncOnce(*E->vcache);
+        E->vpins = new dsv4vis::EncPins((size_t)std::max(0, o.vision_pin_mib) << 20);
+        E->egmask_cap = o.chunk + 16;
+        DCK(cudaHostAlloc((void**)&E->h_egmask, (size_t)2 * E->egmask_cap, cudaHostAllocPortable));
+        logf_("vision tower: %d blocks of width %d, %d heads, patch %d, merge %d, up to %d image tokens (%d patches); %s on "
+              "card %d: %.3f GB of VRAM taken before the expert plan (need %.3f; headroom was %.2f GB)%s; encoder cache %d MiB; "
+              "loaded and self-tested in %.1f s\n",
+              vg.layers, vg.dim, vg.heads, vg.patch, vg.merge, vg.max_tokens, dsv4vis::max_patches(vg),
+              vres ? "weights resident" : "weights streamed from pinned host RAM", vk, E->vit->vram() / 1e9, vneed / 1e9,
+              vfree[vk] / 1e9, vres ? "" : (", " + std::to_string(E->vit->host() >> 20) + " MiB pinned host").c_str(),
+              std::max(0, o.vision_cache_mib), ms_since(tv0) / 1e3);
+        logf_("vision: pictures encoded ahead of their prompt are held up to %d MiB of rows (--vision-pin-mib)\n", std::max(0, o.vision_pin_mib));
+        ldtl("vision tower");
+    }
     // ---- layer split (after the split-independent workspaces): maximize the smallest spare over the 3 cards of
     // free - reserve - head (last card) - sum over its layers of (non-expert + must-be-resident experts)
     {
@@ -3818,6 +3916,12 @@ Engine* create(const Options& opt) {
         std::string f = p + "ffn.";
         W.gate_w = up_bf16(st.get(f + "gate.weight"));
         W.gate_b = up_f32(st.get(f + "gate.bias"));
+        // [dsv4-vision] image rows are routed with their own bias (the reference's Gate.bias_vl, training's
+        // noaux_tc_for_vl; the drafter's layers get none: drafts are text). Read with image input on only
+        if (o.vision) {
+            if (st.has(f + "gate.bias_vl")) W.gate_b_vl = up_f32(st.get(f + "gate.bias_vl"));
+            else if (l == 0) logf_("WARNING: --vision: the model has no image routing bias (gate.bias_vl): image rows are routed with the text bias\n");
+        }
         W.sh_w1 = up_f8_cat(st, f + "shared_experts.w1", f + "shared_experts.w3");   // R8: [w1; w3] one GEMV
         W.sh_w2 = up_f8(st, f + "shared_experts.w2");
         if (is_engram(l)) {
@@ -5571,6 +5675,7 @@ void print_memory(Engine* E) {
         snprintf(b, sizeof b, "  %s %.3f", MTAG[0], ((double)(tot - fr) - sum) / 1e9);
         line += b;
         for (int t = 1; t < NMTAG; t++) {
+            if (t == MT_VISION && !E->vit) continue;   // [dsv4-vision] the line as before without image input
             snprintf(b, sizeof b, " | %s %.3f", MTAG[t], g_mb[c.dev][t] / 1e9);
             line += b;
         }
@@ -6471,6 +6576,8 @@ void reset(Engine* E) {
     seq_stats_flush(E);
     E->nfwd++;
     E->pos = 0;
+    E->images.clear();   // [dsv4-vision] the pictures belong to the sequence
+    E->fwd_vl = false;
     E->cone_min = 0;   // [dsv4-pf15-cone]
     E->xcone_prev = false;   // [dsv4-xcall]
     E->xpend_until = 0;
@@ -6532,6 +6639,26 @@ static double g_egq[2][4] = {};
 // engram for the tokens at positions s .. s + n - 1 (toks holds them): h += gate * value
 static void engram(Engine* E, Card& c, const Layer& W, int l, int s, int n) {
     const int li = l == 1 ? 0 : 1;
+    // [dsv4-vision] image rows take no Engram contribution (the reference's engram_mask = ~image_mask; the per-row mask
+    // of k_eg_gate is upstream PR #159's). dsv4vis::eg_gate_plan says what the gate launches for this pass: every row
+    // (a text sequence, text rows), none (a pass of image rows only: a prefill pass of <= MAXR rows is cut that way),
+    // or the rows of a mask (a chunk with both: the mask goes to the card ahead of the gate launches, from pinned
+    // staging per Engram layer, on the same stream)
+    const uint8_t* eg_mask = nullptr;
+    bool eg_skip = false;
+    if (!E->images.empty() && !tl_cap) {
+        uint8_t row_mask[MAXR];
+        const bool chunk = n > MAXR;
+        DCHECK(!chunk || (c.d_egmask && E->h_egmask && n <= E->egmask_cap), "engram image mask: %d rows > %d", n, E->egmask_cap);
+        uint8_t* hm = chunk ? E->h_egmask + (size_t)li * E->egmask_cap : row_mask;
+        const dsv4vis::EgGate eg = dsv4vis::eg_gate_plan(E->images, s, n, hm);
+        DCHECK(eg != dsv4vis::EG_MASKED || chunk, "a pass of %d rows at %d mixes image and text rows", n, s);
+        eg_skip = eg == dsv4vis::EG_NONE;
+        if (eg == dsv4vis::EG_MASKED) {
+            DCK(cudaMemcpyAsync(c.d_egmask, hm, (size_t)n, cudaMemcpyHostToDevice, c.st));
+            eg_mask = c.d_egmask;
+        }
+    }
     if (tl_cap) {   // R10 step graph (one row, NVMe rows): the decode thread stages the rows after the launch and raises
                     // egflag[li]; the graph waits for it, copies the 24 rows from the pinned staging and decodes them
         DCHECK(E->eg_nvme && n == 1, "graph engram needs NVMe rows and one row");
@@ -6587,7 +6714,7 @@ static void engram(Engine* E, Card& c, const Layer& W, int l, int s, int n) {
             k_eg_decode_q6k_h<<<n * 24, 256, 0, c.st>>>(stg, n * 24, emb);
             DCK(cudaEventRecord(ev, c.st));
             linq(c, W.e_wkv, emb, EG_DIM, n, kv, (HC + 1) * D);
-            k_eg_gate<<<dim3(n, HC), 256, 0, c.st>>>(kv, W.e_qk, c.h);
+            if (!eg_skip) k_eg_gate<<<dim3(n, HC), 256, 0, c.st>>>(kv, W.e_qk, c.h);
             return;
         }
         for (int i0 = 0; i0 < n; i0 += SUB) {
@@ -6608,7 +6735,8 @@ static void engram(Engine* E, Card& c, const Layer& W, int l, int s, int n) {
             if (E->eg_q6k) k_eg_decode_q6k<<<m * 24, 256, 0, c.st>>>(c.d_egrows, m * 24, emb);
             else k_eg_decode_fp8<<<m * 24, 256, 0, c.st>>>(c.d_egrows, m * 24, emb);
             linq(c, W.e_wkv, emb, EG_DIM, m, kv, (HC + 1) * D);
-            k_eg_gate<<<dim3(m, HC), 256, 0, c.st>>>(kv, W.e_qk, c.h + (size_t)i0 * HC * D);
+            if (!eg_skip)   // (no pointer arithmetic on a null mask: the kernel reads any non-null one)
+                k_eg_gate<<<dim3(m, HC), 256, 0, c.st>>>(kv, W.e_qk, c.h + (size_t)i0 * HC * D, eg_mask ? eg_mask + i0 : nullptr);
         }
         return;
     }
@@ -6653,7 +6781,8 @@ static void engram(Engine* E, Card& c, const Layer& W, int l, int s, int n) {
         k_eg_decode<<<m * 24, 256, 0, c.st>>>(c.d_egrows, c.d_egoff, c.d_egbits, m * 24, c.d_cb + 2 * 16,
                                                c.d_cb + 3 * 16, c.d_cb + 4 * 16, emb);
         linq(c, W.e_wkv, emb, EG_DIM, m, kv, (HC + 1) * D);
-        k_eg_gate<<<dim3(m, HC), 256, 0, c.st>>>(kv, W.e_qk, c.h + (size_t)i0 * HC * D);
+        if (!eg_skip)
+            k_eg_gate<<<dim3(m, HC), 256, 0, c.st>>>(kv, W.e_qk, c.h + (size_t)i0 * HC * D, eg_mask ? eg_mask + i0 : nullptr);
     }
 }
 
@@ -8110,6 +8239,44 @@ static size_t pfx_bound(const Engine* E, int k, int l, int n) {
     return std::max(att, (size_t)n * D * 2 + (size_t)n * TOPK / 2 * D * 4 + (size_t)n * (2 * INTER * 4 + INTER * 4 + INTER * 2)) +
            (16 << 20);
 }
+// [dsv4-vision] DSV4_VISDUMP=<dir> (off by default; for checks against a reference implementation or by
+// tools/dsv4_route_check.py):
+//   image_<k>.bf16: per encoded picture the rows its span takes ([span tokens][D] BF16: start, per grid row its rows
+//     and a newline, end; the layout of Project Maya's --dump-image);
+//   prefill_<k>/: a folder per prefill call of a sequence with pictures (k counts them from 0), holding
+//     prompt.ids, spans.txt: the sequence's token ids after the call (comma separated: a reference run can be fed
+//       the same ids) and per picture a line "start n_h n_w";
+//     per chunk with image rows, for layers 0, 20 and the last: route_L<layer>_p<position of row 0>.i32 = int32
+//       position, int32 rows, [rows][6] the router's expert ids, and route_L<layer>_p<position>.logits.f32 = the
+//       router's logits [rows][NE] (with the model's two biases they say which bias each row was routed with).
+// While it is set the prefill runs every layer on every row (no causal cone: the upper layers would skip the rows of a
+// picture early in a prompt), so it costs prefill speed.
+static const char* g_visdump = getenv("DSV4_VISDUMP");
+static void vis_dump(const std::string& name, const void* a, size_t na, const void* b, size_t nb) {
+    const std::string path = std::string(g_visdump) + "/" + name;
+    FILE* f = fopen(path.c_str(), "wb");
+    if (f == nullptr) {
+        logf_("DSV4_VISDUMP: cannot write %s: %s\n", path.c_str(), strerror(errno));
+        return;
+    }
+    if (na) fwrite(a, 1, na, f);
+    if (nb) fwrite(b, 1, nb, f);
+    fclose(f);
+}
+// [dsv4-vision] the router of a prefill chunk. A text chunk: one k_route with the text bias, as before. A chunk of a
+// sequence with pictures: the launches of dsv4vis::route_launches (E->vl_rg, set by layer_fwd for this pass): every row
+// with the text bias, then each image range again with the image bias, on the same stream. k_route itself is unchanged
+static inline void route_rows(const Engine* E, const Layer& W, const float* logits, int n, int* ids, float* w, cudaStream_t st) {
+    if (E->vl_rg.empty()) {
+        k_route<<<cdiv((size_t)n * 32, 256), 256, 0, st>>>(logits, W.gate_b, n, ids, w);
+        return;
+    }
+    for (const dsv4vis::RouteLaunch& L : E->vl_rg) {
+        DCHECK(L.r0 >= 0 && L.nr > 0 && L.r0 + L.nr <= n, "router launch %d + %d of %d rows", L.r0, L.nr, n);
+        k_route<<<cdiv((size_t)L.nr * 32, 256), 256, 0, st>>>(logits + (size_t)L.r0 * NE, dsv4vis::pick_bias(L.vl, W.gate_b, W.gate_b_vl),
+                                                               L.nr, ids + (size_t)L.r0 * TOPK, w + (size_t)L.r0 * TOPK);
+    }
+}
 // on the owner's stream before the attention: counts of the predicted routing into E->h_pfcnt, then ev_pfp
 static void pfx_predict(Engine* E, Card& c, const Layer& W, int n) {
     cudaStream_t st = c.st;
@@ -8125,7 +8292,7 @@ static void pfx_predict(Engine* E, Card& c, const Layer& W, int n) {
     k_hc_pre_rms<<<n, 1024, 0, st>>>(c.h, c.apre, W.ffn_norm, n, xp);
     k_to_bf16s<<<cdiv((size_t)n * D, 256), 256, 0, st>>>(xp, D, n, D, xb, D);
     gemm_bf16(c.blas, xb, D, W.gate_w, D, lg, NE, n, NE, D);
-    k_route<<<cdiv((size_t)n * 32, 256), 256, 0, st>>>(lg, W.gate_b, n, pid, pw);
+    route_rows(E, W, lg, n, pid, pw, st);   // ([dsv4-vision] image rows with the image bias)
     DCK(cudaMemsetAsync(cnt, 0, NE * 4, st));
     k_pfx_count<<<cdiv((size_t)n * TOPK, 256), 256, 0, st>>>(pid, n * TOPK, cnt);
     DCK(cudaMemcpyAsync(E->h_pfcnt, cnt, NE * 4, cudaMemcpyDeviceToHost, st));
@@ -8235,7 +8402,13 @@ static void moe_prefill(Engine* E, Card& c, Layer& W, int l, int n) {
     // routing
     float* logits = (float*)c.phase;
     lin32(c, W.gate_w, NE, D, c.x, D, n, logits, NE);
-    k_route<<<cdiv((size_t)n * 32, 256), 256, 0, st>>>(logits, W.gate_b, n, c.ids, c.rw);
+    route_rows(E, W, logits, n, c.ids, c.rw, st);   // ([dsv4-vision] image rows with the image bias)
+    const bool vdump = g_visdump && E->vl_rg.size() > 1 && (l == 0 || l == 20 || l == NL - 1);   // (opt-in check dump)
+    std::vector<float> vd_lg;
+    if (vdump) {   // the logits before xq overwrites them (same stream; a pageable target: staged at the call)
+        vd_lg.resize((size_t)n * NE);
+        DCK(cudaMemcpyAsync(vd_lg.data(), logits, vd_lg.size() * 4, cudaMemcpyDeviceToHost, st));
+    }
     // xq (bf16, FP8-rounded) of all rows
     bf16* xq = (bf16*)c.phase;   // overwrites logits after the route (stream order)
     // copy ids / weights to the host (route reads logits before q_fp8 writes xq: same stream)
@@ -8245,6 +8418,12 @@ static void moe_prefill(Engine* E, Card& c, Layer& W, int l, int n) {
     auto trs = clk::now();
     DCK(cudaStreamSynchronize(st));
     g_route_sync += ms_since(trs);
+    if (vdump) {   // [dsv4-vision]
+        const int hd2[2] = {tl_rec_s, n};
+        const std::string nm = E->vd_pre + "route_L" + std::to_string(l) + "_p" + std::to_string(tl_rec_s);
+        vis_dump(nm + ".i32", hd2, sizeof hd2, E->h_pids, (size_t)n * TOPK * 4);
+        vis_dump(nm + ".logits.f32", vd_lg.data(), vd_lg.size() * 4, nullptr, 0);
+    }
     const double pf_rs = ms_since(trs);
     if (pf) g_pf.lh[l].rsync += pf_rs;
     // [dsv4-pf8-xqh] xq to the helpers (and the CPU workers) at about half the bytes: E4M3 codes + one power-of-2
@@ -9869,6 +10048,9 @@ static void moe_decode(Engine* E, Card& c, Layer& W, int l, int R) {
     if (E->o.dyn && !tl_cap && !E->dyn_bnd.load(std::memory_order_relaxed)) dyn_apply(E, c, W);   // R10 graph / R11 eager one row: at the step boundary
     float* logits = c.f32tmp2;
     lin32(c, W.gate_w, NE, D, c.x, D, R, logits, NE);
+    // [dsv4-vision] a prefill pass of <= MAXR rows that are all image rows (prefill sets fwd_vl; never a decode step):
+    // the image bias. Every other pass: gate_b, as before
+    const float* gate_b = dsv4vis::pick_bias(E->fwd_vl, W.gate_b, W.gate_b_vl);
     if (g_rec_dx && R == 1) k_rec<<<D / 256, 256, 0, st>>>(c.x, g_rec_dx + (((size_t)(tl_rec_s % REC_T) * NL + l) * 2) * D);
     int* rids = (int*)c.d_rpack;
     float* rw = (float*)(rids + MAXR * TOPK);
@@ -9878,12 +10060,12 @@ static void moe_decode(Engine* E, Card& c, Layer& W, int l, int R) {
     if (ra && !E_rp_off) {   // R10: routing + q_fp8 + the host pack (mapped writes) + flag in one launch (bit-identical)
         char* drp = E->d_rp[l];
         k_route_pub<<<route_pub_grid(R, true), 384, 0, st>>>(
-            logits, W.gate_b, R, c.x, rids, rw, xq, (int*)drp, (float*)(drp + (size_t)MAXR * TOPK * 4),
+            logits, gate_b, R, c.x, rids, rw, xq, (int*)drp, (float*)(drp + (size_t)MAXR * TOPK * 4),
             (float*)(drp + (size_t)MAXR * TOPK * 8), c.d_cnt, E->d_rflag + l * 16, kseq(E), W.d_slot, E->o.car_margin,
             (c.ndyn || E->psplit) ? W.d_dslot : nullptr, E->o.drop_w, g_xh16, early_req(E, R) ? c.d_early + l * 4 : nullptr,
             early_req(E, R) ? W.d_dls[W.card] : nullptr, early_req(E, R) ? E->d_edec + l * 16 : nullptr);
     } else {
-    k_route<<<cdiv((size_t)R * 32, 256), 256, 0, st>>>(logits, W.gate_b, R, rids, rw, W.d_slot, E->o.car_margin,
+    k_route<<<cdiv((size_t)R * 32, 256), 256, 0, st>>>(logits, gate_b, R, rids, rw, W.d_slot, E->o.car_margin,
                                                         (c.ndyn || E->psplit) ? W.d_dslot : nullptr, E->o.drop_w);
     q_fp8(st, c.x, D, R, D, xq, D, nullptr, 0);
     DCK(cudaMemcpyAsync(hrp, c.d_rpack, (size_t)MAXR * TOPK * 8 + (size_t)R * D * 4, cudaMemcpyDeviceToHost, st));
@@ -9904,7 +10086,8 @@ static void moe_decode(Engine* E, Card& c, Layer& W, int l, int R) {
             case 5: k_gemv_f32k<5, 4><<<cdiv(NE, 2), 256, 0, s2>>>(W2.gate_w, NE, D, c.x, D, c.d_elg, NE); break;
             default: k_gemv_f32k<6, 4><<<cdiv(NE, 2), 256, 0, s2>>>(W2.gate_w, NE, D, c.x, D, c.d_elg, NE); break;
         }
-        k_route_pub<<<route_pub_grid(R, false), 384, 0, s2>>>(c.d_elg, W2.gate_b, R, nullptr, c.d_epid, c.d_epw, nullptr,
+        // ([dsv4-vision] the next layer's routing guessed with the bias its router will use for this pass)
+        k_route_pub<<<route_pub_grid(R, false), 384, 0, s2>>>(c.d_elg, dsv4vis::pick_bias(E->fwd_vl, W2.gate_b, W2.gate_b_vl), R, nullptr, c.d_epid, c.d_epw, nullptr,
                                                               E->d_hpred2 + (l + 1) * PRED_STRIDE, nullptr, nullptr,
                                                               c.d_cnt + 1, E->d_pflag2 + (l + 1) * 16, kseq(E), W2.d_slot,
                                                               E->o.car_margin, (c.ndyn || E->psplit) ? W2.d_dslot : nullptr, E->o.drop_w);
@@ -10307,6 +10490,12 @@ static void layer_fwd(Engine* E, int l, int s, int n, int* selk) {
     Layer& W = E->L[l];   // (mutable: the dynamic tier's state)
     Card& c = E->cards[W.card];
     cudaStream_t st = c.st;
+    // [dsv4-vision] the router launches of this layer pass of a prefill chunk (positions s .. s + n - 1: after the
+    // cone's cut too), for route_rows. A text sequence: none (one launch with the text bias, as before)
+    if (n > MAXR) {
+        if (E->images.empty()) E->vl_rg.clear();
+        else dsv4vis::route_launches(E->images, s, n, W.gate_b_vl != nullptr, E->vl_rg);
+    }
     char nvn[16];
     snprintf(nvn, sizeof nvn, "L%02d", l);
     NvR nv_l(nvn);
@@ -10386,12 +10575,12 @@ static void layer_fwd(Engine* E, int l, int s, int n, int* selk) {
             default: k_gemv_f32k<6, 4><<<cdiv(NE, 2), 256, 0, s2>>>(W.gate_w, NE, D, xp, D, lg, NE); break;
         }
         if (!E_rp_off)   // R10: routing + mapped ids + flag in one launch
-            k_route_pub<<<route_pub_grid(n, false), 384, 0, s2>>>(lg, W.gate_b, n, nullptr, pid, pw, nullptr,
+            k_route_pub<<<route_pub_grid(n, false), 384, 0, s2>>>(lg, dsv4vis::pick_bias(E->fwd_vl, W.gate_b, W.gate_b_vl), n, nullptr, pid, pw, nullptr,
                                                                    E->d_hpred + l * PRED_STRIDE, nullptr, nullptr, c.d_cnt + 1,
                                                                    E->d_pflag + l * 16, kseq(E), W.d_slot, E->o.car_margin,
                                                                    (c.ndyn || E->psplit) ? W.d_dslot : nullptr, E->o.drop_w);
         else {
-        k_route<<<cdiv((size_t)n * 32, 256), 256, 0, s2>>>(lg, W.gate_b, n, pid, pw, W.d_slot, E->o.car_margin,
+        k_route<<<cdiv((size_t)n * 32, 256), 256, 0, s2>>>(lg, dsv4vis::pick_bias(E->fwd_vl, W.gate_b, W.gate_b_vl), n, pid, pw, W.d_slot, E->o.car_margin,
                                                             (c.ndyn || E->psplit) ? W.d_dslot : nullptr, E->o.drop_w);
         k_pub_ids<<<1, 1, 0, s2>>>(pid, n, E->d_hpred + l * PRED_STRIDE, E->d_pflag + l * 16, kseq(E));
         }
@@ -10642,7 +10831,8 @@ static void forward(Engine* E, int s, int n) {
     const int nt = n > MAXR && !emb_mt_off ? std::min(8, std::max(1, n / 256)) : 1;
     auto emb_slice = [E, s, n, nt](int t) {
         for (int i = (int)((long)n * t / nt); i < (int)((long)n * (t + 1) / nt); i++)
-            emb_row(E, E->toks[s + i], E->h_emb + (size_t)i * D);
+            if (!image_row_at(E, s + i, E->h_emb + (size_t)i * D))   // [dsv4-vision] a span position: the picture's row
+                emb_row(E, E->toks[s + i], E->h_emb + (size_t)i * D);
     };
     std::vector<std::thread> embt;
     int ns = 1;   // slices handed to threads: 1..ns-1
@@ -11683,7 +11873,9 @@ static void xcone_flush(Engine* E, const char* why) {
     const bool d_plain = E->ds_plain, d_probe = E->ds_probe, so = E->samp_on;
     const int d_cnt = E->ds_cnt, d_lk = E->lk_hold;
     const double d_spec = E->ds_ms_spec, d_pl = E->ds_ms_plain, d_wms = E->ds_wms, d_wtok = E->ds_wtok, d_lam = E->ds_lam;
+    std::vector<dsv4vis::Pic> pics = std::move(E->images);   // [dsv4-vision] the held tokens' pictures: the re-prefill reads their rows
     reset(E);
+    E->images = std::move(pics);
     E->samp_on = false;
     if (!t.empty()) (void)prefill(E, t);
     E->samp_on = so;
@@ -11704,6 +11896,11 @@ int prefill(Engine* E, const std::vector<int>& ids, std::vector<float>* nll, std
     // rows later calls still feed); else it is completed first
     if (E->pos < E->xpend_until && (nll || !E->o.dump.empty() || E->pos + ids.size() + (size_t)follow < (size_t)E->xpend_until))
         xcone_flush(E, "short continuation");
+    if (g_visdump && !E->images.empty()) {   // [dsv4-vision] (opt-in check dump: this call's folder)
+        E->vd_pre = "prefill_" + std::to_string(E->vd_seq++) + "/";
+        const std::string dir = std::string(g_visdump) + "/" + E->vd_pre;
+        if (mkdir(dir.c_str(), 0755) != 0 && errno != EEXIST) logf_("DSV4_VISDUMP: cannot create %s: %s\n", dir.c_str(), strerror(errno));
+    }
     g_instr_ms = 0;
     E->sv_pass = -1;   // [dsv4-srv-stop]
     E->cap_cancel.store(true, std::memory_order_release);   // review r19 L2: cancel a pending capture, do not finish it
@@ -11748,7 +11945,7 @@ int prefill(Engine* E, const std::vector<int>& ids, std::vector<float>* nll, std
         }
         if (step <= MAXR && (int)ids.size() > MAXR) step = pick_step();
     }
-    for (size_t s0 = 0; s0 < ids.size(); s0 += step) {
+    for (size_t s0 = 0, fed = 0; s0 < ids.size(); s0 += fed) {
         // [srv-disconnect] the client left: stop before this chunk (the latency is one chunk, not the whole prompt)
         if (E->pf_abort && __atomic_load_n(E->pf_abort, __ATOMIC_ACQUIRE)) {
             aborted = true;
@@ -11756,6 +11953,12 @@ int prefill(Engine* E, const std::vector<int>& ids, std::vector<float>* nll, std
             break;
         }
         int n = (int)std::min<size_t>(step, ids.size() - s0);
+        // [dsv4-vision] a pass of <= MAXR rows runs on the decode path, whose router takes one bias for the whole pass:
+        // in a sequence with pictures such a pass is cut where a span starts or ends (all image rows or all text rows;
+        // E->fwd_vl tells the pass's routers which). A text sequence, and a chunk: n as before (dsv4vis::prefill_pass)
+        bool vl_pass = false;
+        n = dsv4vis::prefill_pass(E->images, E->pos, n, MAXR, &vl_pass);
+        fed = (size_t)n;
         // review r19 M2: a final chunk of <= MAXR rows runs on the decode path: give the borrowed slots back first (their
         // experts would go to the CPU lane: inexact vs no borrowing, and slower)
         if (n <= MAXR && E->borrow_rows && (E->borrow || E->gborrow)) borrow_ws(E, false);
@@ -11764,13 +11967,17 @@ int prefill(Engine* E, const std::vector<int>& ids, std::vector<float>* nll, std
         E->toks.insert(E->toks.end(), ids.begin() + s0, ids.begin() + s0 + n);
         auto tf = clk::now();
         if (pf_on()) g_pf.nchunk++;
-        E->cone_ok = !nll && E->o.dump.empty();   // [dsv4-pf15-cone] teacher-forced rows / layer dumps need every row (review L3)
+        // [dsv4-pf15-cone] teacher-forced rows / layer dumps need every row (review L3); [dsv4-vision] so does the
+        // opt-in routing dump (the cone drops the rows of a picture early in the prompt at the upper layers)
+        E->cone_ok = !nll && E->o.dump.empty() && !g_visdump;
         // [dsv4-ctx2-xcone] a chunk followed (in this call) by at least XCONE_NEED more rows: layers 21-39 read none of
         // its rows (the last chunk's cone at layer 21 starts past them with a zeroed window), so it stops after layer
         // 20's K/V; no head row, no drafter window (the last chunk writes both)
         const bool lo = E->cone_ok && E_cone && !E_xcone_off && n > MAXR && ids.size() + (size_t)follow - (s0 + n) >= (size_t)xcone_need();
         E->cone_lo = lo;
+        E->fwd_vl = vl_pass;   // [dsv4-vision]
         forward(E, E->pos, n);
+        E->fwd_vl = false;
         E->cone_ok = false;
         E->cone_lo = false;
         E->xcone_prev = lo;
@@ -11842,6 +12049,13 @@ int prefill(Engine* E, const std::vector<int>& ids, std::vector<float>* nll, std
         throw PrefillAborted("prefill cancelled");
     }
     if (E->snap_req >= 0) snap_finish(E);   // [dsv4-srv-pesnap]
+    if (g_visdump && !E->images.empty()) {   // [dsv4-vision] (opt-in check dump: the sequence's ids and its pictures' spans)
+        std::string a, b;
+        for (size_t i = 0; i < E->toks.size(); i++) a += (i ? "," : "") + std::to_string(E->toks[i]);
+        for (const dsv4vis::Pic& p : E->images) b += std::to_string(p.start) + " " + std::to_string(p.n_h) + " " + std::to_string(p.n_w) + "\n";
+        vis_dump(E->vd_pre + "prompt.ids", a.data(), a.size(), "\n", 1);
+        vis_dump(E->vd_pre + "spans.txt", b.data(), b.size(), nullptr, 0);
+    }
     return out;
 }
 
@@ -13356,6 +13570,118 @@ void set_f32k(Engine* E, int on) { opt_changed(E); E_f32k_off = !on; }
 void set_q1(Engine* E, int on) { opt_changed(E); E_q1_off = !on; }
 void set_runahead(Engine* E, int on) { opt_changed(E); E->runahead = on != 0; }
 
+// [dsv4-vision] image input (dsv4.h)
+const dsv4vis::Geo* vision_geo(Engine* E) { return E && E->vit && E->vit->loaded() ? &E->vit->geo() : nullptr; }
+std::string vision_encode(Engine* E, int width, int height, const uint8_t* rgb, const dsv4vis::ImgFp* fp_in, dsv4vis::Pic* out,
+                          int* code, bool ahead, bool* held) {
+    if (held) *held = false;
+    auto fail = [&](int c, const std::string& why) {
+        if (code) *code = c;
+        return why;
+    };
+    if (E == nullptr || E->vit == nullptr || !E->vit->loaded()) return fail(1, "image input is off (the engine runs without --vision 1)");
+    if (out == nullptr || (rgb == nullptr && fp_in == nullptr)) return fail(2, "no pixels");
+    int n_h = 0, n_w = 0;
+    const std::string why = dsv4vis::grid_of(E->vit->geo(), width, height, &n_h, &n_w);
+    if (!why.empty()) return fail(2, why);
+    const dsv4vis::ImgFp fp = fp_in ? *fp_in : dsv4vis::img_fp(width, height, rgb, (size_t)width * (size_t)height * 3);
+    dsv4vis::EncCache::Rows rows;
+    if (rgb == nullptr) rows = E->vcache->peek(fp);   // a reuse probe: a look that counts as no cache hit and keeps nothing recent
+    else {
+        // not cached: the tower runs (its own memory, streams and lock: whatever sequence the engine holds stays as it
+        // is, and the engine's thread may work on meanwhile when this is the encode ahead). One encode per picture:
+        // a second asker waits for the first one's rows (EncOnce)
+        const auto t0 = clk::now();
+        dsv4vis::EncOnce::How how = dsv4vis::EncOnce::HIT;
+        std::string err;
+        rows = E->venc->get(fp, [&](std::string& e) -> dsv4vis::EncCache::Rows {
+            auto v = std::make_shared<std::vector<uint16_t>>();
+            int eh = 0, ew = 0;
+            double ms = 0;
+            if (!E->vit->encode(rgb, width, height, *v, eh, ew, e, &ms)) return nullptr;
+            if (eh != n_h || ew != n_w || v->size() != (size_t)n_h * n_w * D) {
+                e = "vision: the tower returned rows of another size";
+                return nullptr;
+            }
+            // a value that is not finite (an overflow inside the tower) never reaches the cache or a prompt
+            if (!dsv4vis::rows_finite(v->data(), v->size())) {
+                e = "vision: the tower's rows of this picture are not finite";
+                return nullptr;
+            }
+            logf_("[dsv4-vision] picture %d x %d -> grid %d x %d (%d image tokens), encoded in %.0f ms%s (cache: %zu pictures, %.1f MB)\n",
+                  width, height, n_h, n_w, dsv4vis::span_tokens(n_h, n_w), ms, ahead ? " ahead" : " inline", E->vcache->entries(),
+                  E->vcache->bytes() / 1e6);
+            if (g_visdump) {   // (opt-in check dump: the span's rows, markers included)
+                static std::atomic<int> nd{0};
+                std::vector<uint16_t> span;
+                const dsv4vis::Span sp{0, n_h, n_w};
+                for (int q = 0; q < sp.total(); q++) {
+                    const int kind = dsv4vis::row_kind(sp, q);
+                    const uint16_t* src = kind >= 0 ? v->data() + (size_t)kind * D : E->vit->marker(kind);
+                    span.insert(span.end(), src, src + D);
+                }
+                vis_dump("image_" + std::to_string(nd++) + ".bf16", span.data(), span.size() * 2, nullptr, 0);
+            }
+            return v;
+        }, err, &how, !ahead);   // (the look of an encode ahead is no cache hit of a prompt)
+        if (how != dsv4vis::EncOnce::HIT) {
+            if (ahead) {
+                if (how == dsv4vis::EncOnce::RAN && rows) E->vis_ahead++;
+            } else {   // the engine's thread ran the tower or waited for it: the time other requests' tokens waited
+                E->vis_inline++;
+                E->vis_inline_ms = E->vis_inline_ms + ms_since(t0);
+            }
+        }
+        if (!rows) return fail(3, err);
+        if (rows->size() != (size_t)n_h * n_w * D) return fail(3, "vision: the cached rows of this picture have another size");   // (never expected)
+        if (ahead) {   // held for the request that waits for them: its start finds them whatever the cache keeps meanwhile
+            const bool pinned = E->vpins->pin(fp, rows);
+            if (held) *held = pinned;
+            if (!pinned) {
+                static std::atomic<long> nref{0};   // (rate-limited: the bound is reached, the rows live by the cache's rules)
+                const long k = nref++;
+                if (k < 3 || k % 100 == 0)
+                    logf_("[dsv4-vision] a picture encoded ahead is not held (%ld times): --vision-pin-mib %d is full "
+                          "(%zu pictures, %.1f MB held); if the encoder cache drops it, its prompt encodes it again\n",
+                          k + 1, E->o.vision_pin_mib, E->vpins->count(), E->vpins->bytes() / 1e6);
+            }
+        }
+    }
+    out->n_h = n_h;
+    out->n_w = n_w;
+    out->fp = fp;
+    out->rows = rows;   // (null: known by its fingerprint only, for a reuse probe)
+    if (code) *code = 0;
+    return "";
+}
+void set_images(Engine* E, const std::vector<dsv4vis::Pic>& pics) {
+    if (E == nullptr) return;
+    if (E->images.empty() && (pics.empty() || E->vit == nullptr)) return;   // a text sequence stays one: nothing moves
+    E->cap_cancel.store(true, std::memory_order_release);   // (a capture ahead reads the pictures: none runs beside the change)
+    cap_wait(E);
+    E->images.clear();
+    if (E->vit == nullptr) return;
+    for (const dsv4vis::Pic& p : pics)   // (the C API refuses a prompt whose pictures have no rows before it gets here)
+        DCHECK(p.rows && p.n_h >= 1 && p.n_w >= 1 && p.rows->size() == (size_t)p.n_h * p.n_w * D, "set_images: a picture without its rows");
+    E->images = pics;
+}
+void vision_info(Engine* E, long* encodes, long* hits, double* cache_mb, double* ms) {
+    const bool on = E && E->vit;
+    if (encodes) *encodes = on ? E->vit->encodes.load() : 0;
+    if (hits) *hits = on ? E->vcache->hits.load() : 0;
+    if (cache_mb) *cache_mb = on ? E->vcache->bytes() / 1e6 : 0;
+    if (ms) *ms = on ? E->vit->total_ms.load() : 0;
+}
+bool vision_release(Engine* E, const dsv4vis::ImgFp& fp) { return E && E->vpins && E->vpins->unpin(fp); }
+void vision_counts(Engine* E, long* ahead, long* inline_n, double* inline_ms, long* held, double* held_mb) {
+    const bool on = E && E->vit;
+    if (ahead) *ahead = on ? E->vis_ahead.load() : 0;
+    if (inline_n) *inline_n = on ? E->vis_inline.load() : 0;
+    if (inline_ms) *inline_ms = on ? E->vis_inline_ms.load() : 0;
+    if (held) *held = on ? (long)E->vpins->count() : 0;
+    if (held_mb) *held_mb = on ? E->vpins->bytes() / 1e6 : 0;
+}
+
 void destroy(Engine* E) {
     cap_wait(E);
     for (auto& c : E->cards)   // [dsv4-steer] (review L6)
@@ -13453,6 +13779,12 @@ void destroy(Engine* E) {
     for (auto& [id, r] : E->kvres) kvh_release(E, r.host);   // [dsv4-rel5-p3]
     kvh_trim(E, 0);
     delete E->gg;   // R16 [dsv4-gguf-iq] (null outside the GGUF mode)
+    E->images.clear();   // [dsv4-vision]
+    delete E->vit;       // (releases its device and pinned memory)
+    delete E->venc;
+    delete E->vpins;
+    delete E->vcache;
+    if (E->h_egmask) cudaFreeHost(E->h_egmask);
     delete E;
 }
 

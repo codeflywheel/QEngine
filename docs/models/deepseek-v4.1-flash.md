@@ -90,6 +90,14 @@ is ready about 41 s after start with the files in the page cache.
   regenerating a reply reuses it too. Idle conversations move to host RAM (`--archive-gib`, default 32 GiB, least
   recently used out first) and come back with a copy instead of a recompute. `cache_prompt: false` in a request forces
   a full prefill. `usage.prompt_tokens_details.cached_tokens` shows what was reused.
+- **Image input** with `--vision 1` (off by default; for models that ship a vision tower, e.g. DeepSeek-V4.1-Flash-1214):
+  OpenAI `image_url` parts and Anthropic `image` blocks, as `data:` URLs or base64 (the server fetches no image URL).
+  The engine runs the vision tower itself (no PyTorch): the tower's container `vision.bin` + `vision.json` is read from
+  `<model dir>/../vision` (`--vision-dir`). An image costs at most the container's `max_image_tokens` prompt tokens
+  (1,024 for the 1214 model; smaller images cost fewer, e.g. 800x600 pixels: 317). Image rows are routed with the
+  checkpoint's image bias and take no part in the Engram, as in DeepSeek's reference. A repeated image is encoded once
+  (an encoder cache by image content), and prompt reuse is keyed by the images: a follow-up turn with the same images
+  reuses the cached prompt, another image under the same text never does. See [Image input](#image-input).
 - **Stop strings** (`stop`), matched in the answer only, never inside the reasoning.
 - **Sampling**: `temperature`, `top_p`, `top_k`, `min_p`, `seed`; defaults from the GGUF metadata (temperature 1.0,
   top_p 1.0) unless set with `--temperature` / `--top-p`. Speculative decoding with DSpark keeps the sampled
@@ -100,7 +108,9 @@ is ready about 41 s after start with the files in the page cache.
 
 **Known limits**
 
-- Text only: no images. No logprobs, no presence / frequency penalty (the DSV4 sampler has none). Activation
+- Images only with `--vision 1` and a vision container (without it an image part becomes the text note
+  "[image omitted: this server runs without vision]", as for the other models); no video or audio. No logprobs, no
+  presence / frequency penalty (the DSV4 sampler has none). Activation
   steering works with your own vectors (`QE_STEER` / `QE_STEER_DIR`: hidden size 5120, layers 0..39, or one shared
   direction; see [Activation steering](../advanced.md#activation-steering)); no vector is included for this model. A third-party single-direction refusal-ablation file
   loads as the shared form with a sidecar (see [a third-party single-direction ablation file](../advanced.md#a-third-party-single-direction-ablation-file-deepseek-v41-flash)).
@@ -135,8 +145,8 @@ is ready about 41 s after start with the files in the page cache.
 ## Settings
 
 The [common settings](../advanced.md#common-settings) apply (`--max-ctx`, `--think`, `--reasoning-effort`, `--thinking-budget`, `--temperature`,
-`--top-p`, `--served-name`, `--host`, `--port`, `--metrics-port`); presence / frequency penalties and `--vision` do
-not; activation steering (`QE_STEER*`) does. The full list is in [docs/advanced.md](../advanced.md#deepseek-v41-flash).
+`--top-p`, `--served-name`, `--host`, `--port`, `--metrics-port`, `--vision`); presence / frequency penalties,
+`--vision-device` and `--max-image-pixels` do not; activation steering (`QE_STEER*`) does. The full list is in [docs/advanced.md](../advanced.md#deepseek-v41-flash).
 
 | setting | default | what it does |
 |---|---|---|
@@ -150,8 +160,96 @@ not; activation steering (`QE_STEER*`) does. The full list is in [docs/advanced.
 | `--no-dspark` | off | off-switch: decode without the draft model (much slower) |
 | `--engine-args "--dspark-name <stem>"` | – | the drafter stored as `<stem>.json` + `<stem>.bin` in the drafter folder (e.g. `dspark-xs2`) instead of `dspark.json` + `dspark.bin`; the named one always wins, and one that is missing stops the start |
 | `--engine-args "--dspark-iq 1"` | `0` | opt-in: a drafter whose routed experts are i-quants (IQ2_XXS, IQ2_S, IQ3_XXS, IQ3_S; e.g. `dspark-xs2`, IQ2_XXS) runs them as they are on the last card (3.5 GB for IQ2_XXS instead of 5.3 GB of cb3), with the main model's i-quant kernel; without it such a drafter stops the start with the reason (or use `--no-dspark`); IQ1_S (`dspark-xs`) is not supported; an MXFP4 drafter runs as before either way |
+| `--vision 1` | `0` | image input: the engine loads the vision tower from `--vision-dir` and the image routing bias from the GGUF; nothing of either is read without it |
+| `--vision-dir <dir>` | `<model dir>/../vision` | the vision tower's container (`vision.bin` + `vision.json`) |
+| `--vision-resident 0` | `1` | `1`: the tower's weights stay on a GPU (about 1.2 GB of VRAM with its work buffers for the 1214 tower); `0`: they stay in pinned host RAM and are streamed for every image (about 0.25 GB of VRAM and 0.9 GB of pinned host RAM, a slower encode) |
+| `--max-image-mib N` | `64` | an encoded image larger than this is refused (HTTP 400) |
 | `--engine-args "<flags>"` | – | engine flags, e.g. `--cpu-threads N` (default 24), `--reserve-gb X` (VRAM left free per card, default 0.6) |
 | `DSV4_EGMIRROR` | off | faster long prompts on btrfs / XFS through reflink copies of the two Engram shards ([docs](../advanced.md#deepseek-v41-flash)) |
+
+## Image input
+
+With `--vision 1` the engine loads the model's vision tower (a ViT with a 2D rotary position code, then an aligner that
+merges patches into LLM rows) and runs it on one GPU for every new image.
+
+- **The vision container.** `vision.json` holds the tower's config (`vision.num_hidden_layers`, `vision.hidden_size`,
+  `vision.num_attention_heads`, `vision.intermediate_size`, `vision.patch_size`, `vision.rope_theta`,
+  `vision.downsample_ratio`, `vision.max_image_tokens`, `vision.min_pixels`, `image_token_id`) and an index
+  `"tensors": [[name, "BF16", offset, bytes, shape], ...]` into `vision.bin`, the layout of the DSpark container. The
+  tensors are the checkpoint's own, under its names and in its layout (weights as `[out][in]`): `vision.patch_embed.proj.*`,
+  `vision.blocks.N.{norm1,norm2}.weight`, `vision.blocks.N.attn.{wqkv,wo}.{weight,bias}`, `vision.blocks.N.mlp.{w1,w2}.weight`,
+  `vision.norm.weight`, `aligner.{w1,w2}.{weight,bias}`, `image_start`, `image_newline`, `image_end`. The model's GGUF
+  repository ships it as the folder `vision/` next to `Maya-S/` and `dspark/` (models with a vision tower only); to
+  make one from the checkpoint, write those tensors as BF16 one after the other and list them in the index. Every
+  config key and every tensor's size and shape is checked at start; a missing or short file stops the start.
+- **Requests.** OpenAI `{"type": "image_url", "image_url": {"url": "data:image/png;base64,..."}}` and Anthropic
+  `{"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": "..."}}`, in user and system
+  messages, tool results and assistant messages (the model's template writes an image wherever a content list has
+  one; so does this server). An `http(s)` URL, an image that cannot be decoded, an image over `--max-image-mib`, an
+  image of more than 40 megapixels, and an image in a place the prompt format has none are HTTP 400. The text `<｜deepseek_image｜>` typed in a message stays
+  plain text.
+- **Size.** As in DeepSeek's `image_processor.py`: an image below `min_pixels` is scaled up, each side is rounded up
+  to a multiple of the patch size, a larger image is shrunk (aspect kept) until it costs at most `max_image_tokens`,
+  then fitted with gray padding. Before that the EXIF orientation is applied and transparent areas become white (the
+  reference does neither: a rotated phone photo would come in sideways and a transparent background black). With the
+  1214 container (patch 14, merge 3, 544^2 minimum pixels, 1,024 tokens): a
+  100x100 image is 184 tokens, 800x600 is 317, 1920x1080 is 968.
+- **VRAM.** The tower takes its memory once, at start, before the expert pools are sized: its weights (resident mode)
+  and the work buffers of the largest image. An image later allocates nothing and moves no expert out of VRAM. The
+  start-up line `vision tower: ...` shows the card (the one with the most free memory then; `--engine-args
+  "--vision-card N"` picks one) and the bytes; `card N VRAM GB` lists them as `vision tower`. The VRAM it takes holds
+  about 130 fewer 2-bit experts in resident mode (1.17 GB), about 27 with `--vision-resident 0` (0.25 GB). `--vision-resident 0` keeps the weights in pinned host RAM instead.
+- **Speed.** The attention of the tower is one fused kernel on the tensor cores (no patches x patches score matrix);
+  the linear layers are cuBLAS. Encoded images are kept by content (`--engine-args "--vision-cache-mib N"`, default
+  256 MiB, about 10 MB for a 1,024-token image), so an image sent again with every turn is encoded once. With
+  `--vision-cache-mib 0` only the conversations that still hold an image keep its rows: while several requests take
+  turns, a request whose image no conversation holds yet has it encoded again each time its turn comes. Images are
+  told apart by a SHA-256 fingerprint of their resized pixels, computed by the server once per image; the queue's
+  reuse estimate uses the fingerprints alone and never runs the tower.
+- **Other requests keep running.** A new image costs the tower about a third of a second at 1,024 tokens. The
+  server encodes a queued request's new images on a worker thread (the engine's `dsv4_encode_image`, a C call that
+  may run beside the others) and starts the request when they are done, so the thread that generates everybody's
+  tokens never runs the tower: a request with four new images used to stop every other stream for the 1.4 s of its
+  encodes. While its images are encoded the request waits in the queue and nothing waits behind it. The engine
+  holds the rows of an image encoded this way until its request is over (`dsv4_release_image`), whatever the encoder
+  cache keeps meanwhile, also with `--vision-cache-mib 0`: up to 512 MiB of rows (`--engine-args "--vision-pin-mib
+  N"`, about 10 MB per 1,024-token image); past that an image is encoded ahead but not held and its request may
+  encode it again at its start (`ahead_not_held` and `inline` below count that). At most 16 images or 128 MiB of
+  pixels wait for the worker at a time (more join as room frees); a client that disconnects while queued takes its
+  waiting encodes with it; an image the engine refuses is HTTP 400 as before. The encode shares its GPU with the
+  engine, one tower block at a time, so tokens of other requests come a little slower while it runs.
+- **Prompt reuse.** Every cached state (the held conversation, its prompt-end snapshot, archive entries, shared
+  system prompts) carries the fingerprints and positions of the images it was computed from. A prompt reuses a state
+  as far as its images are the same ones at the same places: up to the first image always, beyond it only then.
+- **Memory on the host.** The pixel limit bounds a request: 40 megapixels decode to 120 MB (160 MB with alpha), and
+  only an image with an orientation tag or transparency needs about as much again for the turned or matted copy;
+  after the resize an image is at most about 5.4 MB. The server keeps resized images by content for the next turn of
+  their conversation, up to 64 MiB of pixels (least recently used out first).
+- **Monitoring.** `/api/stats` `engine.dsv4.vision`: images encoded, encoder cache hits (a start that found an
+  image's rows; the queue's reuse estimates are not counted), cache MB, encode ms; `ahead` (images encoded by the
+  worker), `inline` and `inline_ms` (starts that found an image neither encoded nor being encoded and ran the tower,
+  or waited for it, on the generating thread: 0 in normal operation, and the time every other request waited),
+  `ahead_queue`, `ahead_failed`, `ahead_cancelled`, `ahead_not_held`, and `held` / `held_mb` (images whose rows are
+  held for a request that is queued or in service). The worker's own lookups are not cache hits. The engine's log
+  line of each encode says `ahead` or `inline`. This block is read when `/api/stats` is asked for; the rest of
+  `engine` is the scheduler's snapshot of its last pass, and an idle scheduler takes none.
+  `/v1/models` lists `image` in `input_modalities`.
+- **Checking a build.** With the environment variable `DSV4_VISDUMP=<folder>` the engine writes what it computed for
+  images: `image_<k>.bf16`, the rows of each encoded image (`[span tokens][5120]` BF16: start row, per grid row its
+  rows and a newline row, end row), and per prompt part with images a folder `prefill_<k>/` with the token ids
+  (`prompt.ids`), the image spans (`spans.txt`, lines `start n_h n_w`) and, for layers 0, 20 and the last, the router's
+  logits and choices of every chunk that holds image rows. `python3 tools/dsv4_route_check.py --gguf <model folder>
+  --dump <folder>` recomputes the choices from the logits and the model's two routing biases and reports per layer
+  whether every image row was routed with the image bias and every text row with the text bias (`ROUTE CHECK PASS`).
+  The dump makes the prompt slower (every layer runs on every row); leave it off in service.
+  The tower itself is checked against a CPU reference that rounds nothing between the stored weights and the output
+  rows: `tools/dsv4_vision_ref.cpp` (its header says how to build it; `encode` writes the reference rows of an RGB
+  file, `compare` and `gate` give per-row cosines of two dumps). Inside the tower the engine keeps values a layer
+  reads as fp16 and sums in FP32; a model run in BF16 rounds more, and this tower is sensitive to it (single rows of
+  two correct BF16 implementations differ by a cosine of 0.8 to 0.95 on flat synthetic images), so compare a build
+  with the reference, not with another engine.
+
+The Docker image needs Pillow for this (the default image has it; a build with `--build-arg VISION=0` has not).
 
 ## Benchmarks
 

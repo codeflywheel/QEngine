@@ -104,6 +104,32 @@ class CLib:
         L.dsv4_end_request.argtypes = [ctypes.c_void_p]
         L.dsv4_trim.restype = ctypes.c_int   # [dsv4-srv-stop]
         L.dsv4_trim.argtypes = [ctypes.c_void_p, ctypes.c_int]
+        # [dsv4-vision] image input (the engine runs the vision tower; an older library has none of these)
+        self.has_vision = all(hasattr(L, f) for f in ("dsv4_vision_info", "dsv4_add_image_fp", "dsv4_clear_images"))
+        if self.has_vision:
+            L.dsv4_vision_info.restype = ctypes.c_int
+            L.dsv4_vision_info.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_int)]
+            # (fp: 16 bytes; rgb: height * width * 3 bytes read by its length, or None for a probe: bytes pass uncopied)
+            L.dsv4_add_image_fp.restype = ctypes.c_int
+            L.dsv4_add_image_fp.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_char_p,
+                                            ctypes.c_char_p]
+            L.dsv4_clear_images.restype = None
+            L.dsv4_clear_images.argtypes = [ctypes.c_void_p]
+            if hasattr(L, "dsv4_vision_stats"):
+                L.dsv4_vision_stats.restype = ctypes.c_int
+                L.dsv4_vision_stats.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_double)]
+            if hasattr(L, "dsv4_vision_counters"):
+                L.dsv4_vision_counters.restype = ctypes.c_int
+                L.dsv4_vision_counters.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_double), ctypes.c_int]
+            if hasattr(L, "dsv4_encode_image"):
+                # the encode ahead: the one call another thread makes while the scheduler thread drives the handle
+                # (ds_vision_pre.Ahead); ctypes drops the GIL for its length
+                L.dsv4_encode_image.restype = ctypes.c_int
+                L.dsv4_encode_image.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_int, ctypes.c_char_p, ctypes.c_char_p]
+            if hasattr(L, "dsv4_release_image"):   # (the end of the hold dsv4_encode_image took; any thread)
+                L.dsv4_release_image.restype = ctypes.c_int
+                L.dsv4_release_image.argtypes = [ctypes.c_void_p, ctypes.c_char_p]
+        self.has_ahead = self.has_vision and hasattr(L, "dsv4_encode_image") and hasattr(L, "dsv4_release_image")
         L.dsv4_archive_info.restype = ctypes.c_int   # [dsv4-rel1-arch]
         L.dsv4_archive_info.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_double), ctypes.POINTER(ctypes.c_int),
                                         ctypes.POINTER(ctypes.c_long)]
@@ -145,6 +171,27 @@ class CLib:
     def set_sampling(self, t, top_p, top_k, min_p, seed):
         self.L.dsv4_set_sampling(self.h, float(t), float(top_p), int(top_k), float(min_p), int(seed) & ((1 << 64) - 1))
 
+    def vision_info(self):   # [dsv4-vision] the engine's (patch, merge, max tokens, min pixels, image token, width, 0, 0); None = off
+        if not self.has_vision:
+            return None
+        v = (ctypes.c_int * 8)()
+        return list(v) if self.L.dsv4_vision_info(self.h, v) else None
+
+    def vision_stats(self):
+        """[dsv4-vision] pictures encoded, encoder cache hits, cache MB, encode ms; with dsv4_vision_counters also:
+        encoded ahead, encodes the scheduler thread ran or waited for (the fallback), their ms, pictures held for
+        their requests, their MB. None = off"""
+        if not self.has_vision:
+            return None
+        if hasattr(self.L, "dsv4_vision_counters"):
+            v = (ctypes.c_double * 9)()
+            n = self.L.dsv4_vision_counters(self.h, v, 9)
+            return list(v)[:n] if n > 0 else None
+        if not hasattr(self.L, "dsv4_vision_stats"):
+            return None
+        v = (ctypes.c_double * 4)()
+        return list(v) if self.L.dsv4_vision_stats(self.h, v) else None
+
     def start(self, ids, cache=True):
         if not cache:   # [dsv4-rel1-arch] cache_prompt false: no reuse for this request
             self.L.dsv4_set_nocache(self.h)
@@ -155,6 +202,9 @@ class CLib:
             self._lost()
         if t == -5:
             self._cancelled()
+        if t == -6:   # [dsv4-vision] (never expected: the server builds the ids and the pictures' spans together)
+            raise RuntimeError("the engine refused the prompt: a token id outside the vocabulary, or pictures that do not "
+                               "sit on its image tokens (see the server log)")
         return t, reuse.value
 
     abort = None   # [srv-disconnect] the cancel flag (ctypes.c_int) of the prompt being prefilled (Dsv4Engine.prefill_more)
@@ -225,6 +275,9 @@ class CLib:
             self._lost()
         if r == -5:
             self._cancelled()
+        if r == -6:   # [dsv4-vision] as in start()
+            raise RuntimeError("the engine refused the prompt: a token id outside the vocabulary, or pictures that do not "
+                               "sit on its image tokens (see the server log)")
         if r < 0:
             raise RuntimeError("context overflow")
         return reuse.value
@@ -301,6 +354,12 @@ def engine_args(a):
         if not (0.0 <= a.drop_w <= 1.5):
             raise SystemExit("--drop-w: a value in [0, 1.5] (0 = exact routing)")
         args += f" --drop-w {a.drop_w}"
+    if getattr(a, "vision", 0):   # [dsv4-vision] the engine loads the vision tower (and reads the image routing bias)
+        args += " --vision 1"
+        if getattr(a, "vision_dir", None):
+            args += f" --vision-dir {a.vision_dir}"
+        if not getattr(a, "vision_resident", 1):
+            args += " --vision-resident 0"
     if a.engine_args:
         args += " " + a.engine_args
     # a fixed expert ranking at every start (greedy text = f(prompt, settings, files)); --engine-args "--profile
@@ -315,7 +374,7 @@ class _Seq:
     """One virtual slot: a request in service."""
     __slots__ = ("ids", "jid", "hint", "fed", "reuse", "first", "out", "samp", "sw", "limit", "done", "served",
                  "cache", "mask", "sio", "constrained", "ban", "pf_s", "trim_ok", "rng", "banmask", "trim_lost", "check",
-                 "gbuf", "abort", "steer")
+                 "gbuf", "abort", "steer", "mm")
 
     def __init__(self, ids, jid, hint, limit):
         self.ids, self.jid, self.hint = list(ids), jid, hint
@@ -329,6 +388,7 @@ class _Seq:
         self.abort = None        # [srv-disconnect] the request's cancel flag (ctypes.c_int; set_abort_flag)
         self.check, self.gbuf = None, None   # [dsv4-rel8-optgram] the grammar checker; its mask scratch
         self.steer = None        # [dsv4-steer] the request's steering selection (set_steering before start_begin)
+        self.mm = None           # [dsv4-vision] the request's pictures [(start, width, height, rgb, fingerprint)] (start_begin)
 
 
 class Dsv4Engine(SteeringMixin):
@@ -378,8 +438,22 @@ class Dsv4Engine(SteeringMixin):
         # [dsv4-steer] activation steering (QE_STEER / QE_STEER_DIR / QE_STEER_DEFAULT, read by dsv4_create)
         self.fns = {"qe_set_steering"} if hasattr(c.L, "qe_set_steering_ex") else set()
         self._sel = self._c_sel = None   # the next start's selection; the one the C API holds now
+        # [dsv4-vision] image input: the library has it and the engine loaded its tower (--vision 1)
+        self._vinfo = c.vision_info() if getattr(c, "has_vision", False) else None
+        self._vlink = None     # the picture list the C API holds now (ds_vision_pre.EngineLink; made at the first use)
+        # the encode ahead (ds_vision_pre.Ahead; its thread starts with the first picture. None: the library has no
+        # dsv4_encode_image and a start encodes its pictures itself). Made here, not at first use: request threads
+        # (mm_prepare) and the scheduler thread (mm_ready) both reach it. mm_wake: set by the server, called by the
+        # worker thread after each finished encode (a request may have become ready)
+        self._ahead = None
+        self.mm_wake = None
+        if self._vinfo is not None and getattr(c, "has_ahead", False):
+            import ds_vision_pre
+            self._ahead = ds_vision_pre.Ahead(c.L, c.h, on_done=self._mm_done)
+        # (mm_slices: a request with pictures is time-sliced like any other: its pictures travel with its slot, so the
+        # scheduler may start it beside prompts in flight; the engines that take images at one start say no)
         self.caps = {"chunked": True, "batch": True, "cache": True, "archive": True, "monitor": True, "stops": True,
-                     "grammar": c.has_logits, "logprobs": False, "vision": False,
+                     "grammar": c.has_logits, "logprobs": False, "vision": self._vinfo is not None, "mm_slices": True,
                      "qe_ban_tokens": c.has_logits}   # tool_choice none: DSpark steps, a banned token redone masked
         self.seqs = {}         # slot -> _Seq (in service)
         self.jid = 0
@@ -510,14 +584,95 @@ class Dsv4Engine(SteeringMixin):
         self.held = None
 
     def close(self):
-        pass   # (the process exits; dsv4_destroy is not called, as dsv4_app)
+        self.mm_close()   # [dsv4-vision] no encode ahead is left inside the library
+        # (the process exits; dsv4_destroy is not called, as dsv4_app)
 
     # ------------------------------------------------------------------ admission
     def can_admit(self, n):
         return len(self.seqs) < len(self.slots) and n <= self.max_t
 
     def probe_cached(self, ids):
-        return self.c.reusable(list(ids)) if ids and self.c.has_sched else 0
+        if not (ids and self.c.has_sched):
+            return 0
+        # [dsv4-vision] the cached states are keyed by the prompt's pictures too. A probe (the scheduler asks for every
+        # queued request, twice a second) sends fingerprints and spans only: nothing is encoded, no pixel is read
+        try:
+            self._use_mm(getattr(ids, "mm", None), rows=False)
+        except Exception:   # (a picture the engine refuses: the start reports it; nothing of it is reusable)
+            return 0
+        return self.c.reusable(list(ids))
+
+    # ------------------------------------------------------------------ image input [dsv4-vision]
+    def vision_geometry(self):
+        """The vision tower's geometry (ds_vision_pre.Geometry) when the engine runs with image input, else None."""
+        if self._vinfo is None:
+            return None
+        import ds_vision_pre
+        return ds_vision_pre.geometry_from_info(self._vinfo)
+
+    def _mm_done(self):   # (the worker thread)
+        wake = self.mm_wake
+        if wake is not None:
+            wake()
+
+    def mm_prepare(self, mm):
+        """A request with pictures was queued: the worker encodes the ones the engine does not hold (any thread)."""
+        if self._ahead is not None and mm:
+            self._ahead.prepare(mm)
+
+    def mm_ready(self, mm):
+        """False while one of the request's pictures is still to be encoded: the scheduler leaves it queued and goes
+        on with the others (it never waits here). A picture whose encode failed counts as ready: the start reports it."""
+        return True if self._ahead is None or not mm else self._ahead.ready(mm)
+
+    def mm_release(self, mm):
+        """The request is over (finished, failed or cancelled; queued or started): encodes only it waited for are dropped."""
+        if self._ahead is not None and mm:
+            self._ahead.release(mm)
+
+    def mm_close(self):
+        if self._ahead is not None:
+            self._ahead.close()
+
+    def vision_stats_dict(self):
+        """/api/stats engine.dsv4.vision. inline: starts that found a picture neither encoded nor being encoded, so the
+        scheduler thread ran the tower or waited for it (every other request's tokens waited inline_ms): 0 in the
+        normal path, where the worker encoded it ahead. held: pictures whose rows the engine holds for a request that is
+        queued or in service; ahead_not_held: encoded ahead past the engine's bound (--vision-pin-mib), so not held."""
+        vs = self.c.vision_stats() if hasattr(self.c, "vision_stats") else None
+        if vs is None:
+            return None
+        d = {"encoded": int(vs[0]), "cache_hits": int(vs[1]), "cache_mb": round(vs[2], 1), "encode_ms": round(vs[3], 1)}
+        if len(vs) >= 7:
+            d.update(ahead=int(vs[4]), inline=int(vs[5]), inline_ms=round(vs[6], 1))
+        if len(vs) >= 9:
+            d.update(held=int(vs[7]), held_mb=round(vs[8], 1))
+        if self._ahead is not None:
+            st = self._ahead.stats()
+            d.update(ahead_queue=st["queued"] + st["running"], ahead_failed=st["failed"], ahead_cancelled=st["cancelled"],
+                     ahead_not_held=st["not_held"])
+        return d
+
+    def stats_live(self):
+        """The parts of pool_info() that change while the scheduler is idle, read by whoever asks for /api/stats
+        (metrics.Metrics.set_engine_live): {path into pool_info(): value}. Any thread: dsv4_vision_counters and the
+        worker's own counters are safe beside every other call."""
+        vs = self.vision_stats_dict()
+        return {} if vs is None else {("dsv4", "vision"): vs}
+
+    def _use_mm(self, mm, rows=True):
+        """The pictures of the prompt the next start / part / resume / probe carries, as the C API's list. Requests are
+        time-sliced, so every such call of a request sets its own list first; the engine encodes a picture once (its
+        encoder cache) and an unchanged list is not sent again. rows False (a probe): fingerprints and spans only."""
+        if not getattr(self.c, "has_vision", False):
+            if mm:
+                import ds_vision_pre
+                raise ds_vision_pre.ImageRefused("image input: this engine has no image input")
+            return
+        if self._vlink is None:
+            import ds_vision_pre
+            self._vlink = ds_vision_pre.EngineLink(self.c.L, self.c.h)
+        self._vlink.use(mm, rows)
 
     # ------------------------------------------------------------------ prefill
     def set_steering(self, vec=-2, scale=1.0, mode=-1, lo=-1, hi=-1):
@@ -528,22 +683,40 @@ class Dsv4Engine(SteeringMixin):
         self._sel = self._c_sel = sel
 
     def _use(self, s):
-        """[dsv4-steer] the slot's steering as the C API's selection before a start / part / resume of its conversation"""
+        """[dsv4-steer] the slot's steering as the C API's selection before a start / part / resume of its conversation;
+        [dsv4-vision] its pictures as the C API's list (the states are keyed by both)"""
         if s.steer is not None and s.steer != self._c_sel and "qe_set_steering" in self.fns:
             SteeringMixin.set_steering(self, *s.steer)
             self._c_sel = s.steer
+        self._use_mm(s.mm)
 
     def start_begin(self, ids, k=3, affinity=0, hint=0, mm=None):
-        if mm is not None:
-            raise RuntimeError("this engine has no image input")
         from engine import StartRefused
+        if mm is not None and self._vinfo is None:
+            raise RuntimeError("this engine has no image input")
         if len(ids) + 16 > self.max_t:
             raise StartRefused(StartRefused.TOO_LONG)
         slot = next((i for i in range(len(self.slots)) if i not in self.seqs), None)
         if slot is None:
             raise StartRefused(StartRefused.NO_ROOM)
+        if mm:
+            # [dsv4-vision] mm = [(start, width, height, rgb, fingerprint), ...] (app.py: ds_vision_pre.Pictures.build). The engine
+            # takes the pictures here (the tower encodes the new ones now; the held conversation is not touched): one
+            # it refuses fails this request as bad input (HTTP 400), before the request takes a slot
+            import ds_vision_pre
+            try:
+                # a picture whose encode ahead failed: the same answer the encode here would give, without running
+                # the tower again on this thread
+                bad = self._ahead.failure(mm) if self._ahead is not None else None
+                if bad is not None:
+                    ds_vision_pre.raise_encode(*bad)
+                self._use_mm(mm)
+            except ds_vision_pre.ImageRefused as ex:
+                print(f"[dsv4] {ex}", flush=True)
+                raise StartRefused(StartRefused.BAD_INPUT) from ex
         self.jid += 1
         self.seqs[slot] = _Seq(ids, self.jid, int(hint or 0), self.max_t)
+        self.seqs[slot].mm = mm or None
         self.seqs[slot].steer = self._sel
         self.bound = slot
         return slot
@@ -885,6 +1058,9 @@ class Dsv4Engine(SteeringMixin):
              "prefix": {"made": pm, "used": pu}, "sched": dict(self.counters),
              "refills": {"count": self.counters["reprefills"], "tokens": self.counters["refill_tokens"],
                          "s": round(self.counters["refill_s"], 3)}}
+        vs = self.vision_stats_dict()
+        if vs is not None:   # [dsv4-vision] the tower: pictures encoded, encoder cache hits, the encode ahead
+            d["vision"] = vs
         es = c.stats()
         if es is not None:   # DSV4_STATS=1: engine totals since the start
             d["passes"] = dict(zip(("passes", "tokens", "pass_ms", "lane_ms", "route_ms", "host_gb", "lane_gb"), es))
@@ -1041,6 +1217,7 @@ class Dsv4Template:
         import dsv4_chat
         import threading
         self.C = dsv4_chat
+        self.images = False   # [dsv4-vision] the server runs with image input: image blocks render as the image token
         self.hints = {}
         self.mu = threading.Lock()   # (request threads: review L9)
 
@@ -1058,10 +1235,17 @@ class Dsv4Template:
         return e
 
     def render(self, messages, tools=None, **kw):
+        return self.render_images(messages, tools, **kw)[0]
+
+    def render_images(self, messages, tools=None, **kw):
+        """[dsv4-vision] -> (prompt text, order): order = per image literal written, in the prompt's order, the image
+        block's "_i" (the server's index of that image in the request; None for a block without one)."""
         import jinja2
         thinking = kw.get("enable_thinking", True) is not False
+        order = []
         try:
-            return self.C.encode(messages or [], tools or None, thinking=thinking, effort=self.effort(kw.get("reasoning_effort")))
+            return self.C.encode(messages or [], tools or None, thinking=thinking, effort=self.effort(kw.get("reasoning_effort")),
+                                 images=self.images, image_order=order), order
         except ValueError as ex:   # an unknown effort / role: HTTP 400 through prompt()'s template error path
             raise jinja2.TemplateError(str(ex)) from ex
 
