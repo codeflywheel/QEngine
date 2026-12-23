@@ -131,6 +131,10 @@ class CLib:
         if self.has_idle:
             L.dsv4_ctx_idle.restype = ctypes.c_int
             L.dsv4_ctx_idle.argtypes = [ctypes.c_void_p]
+        self.has_dslot = hasattr(L, "dsv4_draft_slot")   # [dsv4-draft-stats] (qe_draft_stats: engine_stats.DraftStats)
+        if self.has_dslot:
+            L.dsv4_draft_slot.restype = None
+            L.dsv4_draft_slot.argtypes = [ctypes.c_void_p, ctypes.c_int]
         L.dsv4_reset.restype = None
         self.h = L.dsv4_create(args.encode())
         if not self.h:
@@ -254,6 +258,10 @@ class CLib:
     def trim(self, keep):   # [dsv4-srv-stop]: hold only the first `keep` tokens (prompt + reply); False = hold dropped
         return bool(self.L.dsv4_trim(self.h, int(keep)))
 
+    def draft_slot(self, slot):   # [dsv4-draft-stats] the steps that follow are this server slot's (its draft counters)
+        if self.has_dslot:
+            self.L.dsv4_draft_slot(self.h, int(slot))
+
     def step(self, cap=32):   # [dsv4-dec3-cap]: the engine accepts at most cap tokens (what max_tokens still allows)
         n = self.L.dsv4_step(self.h, self.out, max(1, min(32, cap)))
         if n == -2:   # (nothing fed: the held conversation stays as it was)
@@ -338,6 +346,7 @@ class Dsv4Engine(SteeringMixin):
         t0 = time.time()
         self.c = c = CLib(a.engine_lib, engine_args(a))
         self.lib, self.h = c.L, c.h   # (SteeringMixin: the library's tier-10 calls; an older one: default / off only)
+        self._dslot = getattr(c, "draft_slot", None)   # [dsv4-draft-stats] (None: a CLib without it, e.g. a test's fake)
         print(f"[dsv4] engine ready in {time.time() - t0:.0f} s; context {c.max_ctx}", flush=True)
         if getattr(a, "ctx_static", 0) and a.ctx_static == a.max_ctx:   # one default for both reservations (user 11-19)
             print(f"[dsv4] max context {c.max_ctx} (default without --max-ctx: {a.max_ctx} with either context reservation; "
@@ -757,6 +766,8 @@ class Dsv4Engine(SteeringMixin):
             return []
 
     def _pass_i(self, slot, s):
+        if self._dslot is not None:   # [dsv4-draft-stats] this pass's drafts count for this slot (requests take turns)
+            self._dslot(slot)
         r = self._activate(slot)
         if r is not None:
             toks = [] if r < 0 else [r]

@@ -21,7 +21,8 @@ limits listed below.
 revision `c33d87b8`), read as they are: the routed experts (IQ2_XXS / IQ2_S / IQ3_XXS / IQ3_S), the dense weights
 (Q8_0), the Engram tables (Q6_K), the tokenizer and the chat format from the GGUF metadata, and the DSpark drafter from
 the `dspark/` folder next to `Maya-S/`. Nothing is converted on disk and the model directory is never written. About
-347 GB with the drafter (`dspark.*`; the other `dspark-xs*` files there are not read):
+347 GB with the drafter (`dspark.*`; the other `dspark-xs*` files there are read only when one is named with
+`--dspark-name`: `dspark-xs2` (IQ2_XXS) also needs `--dspark-iq 1`, and `dspark-xs` (IQ1_S) is not supported):
 
     hf download peasantsmith/DeepSeek-V4.1-Flash-1017-Maya-GGUF --revision c33d87b8 \
       --include "Maya-S/*" "dspark/dspark.*" --local-dir models/DeepSeek-V4.1-Flash-1017-GGUF
@@ -147,6 +148,8 @@ not; activation steering (`QE_STEER*`) does. The full list is in [docs/advanced.
 | `--tier-reset` | off | opt-in: after each request the expert placement goes back to its state after loading, so repeating a greedy request gives the same text; serves one request at a time and turns prefix sharing off; costs decode speed |
 | `--no-prefix-share` | off | off-switch: no shared copies of system prompts |
 | `--no-dspark` | off | off-switch: decode without the draft model (much slower) |
+| `--engine-args "--dspark-name <stem>"` | – | the drafter stored as `<stem>.json` + `<stem>.bin` in the drafter folder (e.g. `dspark-xs2`) instead of `dspark.json` + `dspark.bin`; the named one always wins, and one that is missing stops the start |
+| `--engine-args "--dspark-iq 1"` | `0` | opt-in: a drafter whose routed experts are i-quants (IQ2_XXS, IQ2_S, IQ3_XXS, IQ3_S; e.g. `dspark-xs2`, IQ2_XXS) runs them as they are on the last card (3.5 GB for IQ2_XXS instead of 5.3 GB of cb3), with the main model's i-quant kernel; without it such a drafter stops the start with the reason (or use `--no-dspark`); IQ1_S (`dspark-xs`) is not supported; an MXFP4 drafter runs as before either way |
 | `--engine-args "<flags>"` | – | engine flags, e.g. `--cpu-threads N` (default 24), `--reserve-gb X` (VRAM left free per card, default 0.6) |
 | `DSV4_EGMIRROR` | off | faster long prompts on btrfs / XFS through reflink copies of the two Engram shards ([docs](../advanced.md#deepseek-v41-flash)) |
 

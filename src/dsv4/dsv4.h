@@ -152,6 +152,9 @@ struct Options {
     std::string gguf_model;      // release prep [dsv4-rel-gguf]: the whole model from this GGUF dir (Maya-S split set): no
                                  // checkpoint, no pack; derived data in cache_dir
     std::string dspark_dir;      // the DSpark drafter dir (dspark.bin + dspark.json); default <gguf_model>/../dspark
+    std::string dspark_name;     // [dsv4-dspark-iq] the drafter's file stem in dspark_dir (<stem>.json + <stem>.bin, e.g.
+                                 // dspark-xs2); a named stem always wins over a dspark.* beside it, and one that is missing
+                                 // stops the start with DSpark on. Empty: dspark.* only (no directory scan)
     std::string cache_dir;       // derived data (expert profile, drafter repack); default $XDG_CACHE_HOME or ~/.cache /qengine/dsv4
     std::string profile;         // [dsv4-rel-gguf]: starting expert profile (a dsv4-profile file or a pack.json) when the
                                  // cache has none yet
@@ -197,6 +200,14 @@ struct Options {
                                  // (plain / pass order -> admission ages -> residency) and cost 2-14 % tok/s
     int dspark_cb3 = 1;          // R8: drafter experts as cb3g128 from PACK/draft_cb3.bin when present (5.3 instead of
                                  // 7.2 GB on the last card; only the acceptance can change, never the output); 0 = FP4
+    int dspark_iq = 0;           // [dsv4-dspark-iq] opt-in: a drafter whose routed experts are GGUF i-quants (IQ2_XXS, IQ2_S,
+                                 // IQ3_XXS, IQ3_S; e.g. dspark-xs2: IQ2_XXS) runs them as they are in VRAM (the main
+                                 // model's i-quant kernel, gg_moe_launch_q2). 0 = such a drafter stops the start while DSpark
+                                 // is on (an MXFP4 drafter runs as before either way)
+    int dspark_xf = 0;           // [dsv4-dspark-iq] set at load (gm_prepare), never by a flag: the drafter's expert format
+                                 // (gg_expert_fmt of w1 / w3 / w2) on the native i-quant path; 0 = the cb3 / FP4 paths
+    std::string dspark_cb3_name; // [dsv4-dspark-iq] set at load (gm_prepare), never by a flag: the drafter's cb3 file in
+                                 // `packed`, named after the drafter (draft_cb3-<key>.bin); empty = draft_cb3.bin (a pack's)
     float dspark_tau = 0.f;      // > 0: verify the leading drafts while the product of their confidences
                                  // (sigmoid of the confidence head) stays >= tau
     std::string placement_in;    // resident set to load (json of placement_out), for runs that must match
@@ -262,6 +273,9 @@ int decode_logits_plain(Engine* E, int t, float* out);
 // passes what max_tokens still allows, so a max_tokens end leaves the held sequence = what the client got (a cancel
 // between passes still leaves it ahead: the next prompt then re-prefills)
 int decode_spec(Engine* E, int t, std::vector<int>& out, StepTimes* tm = nullptr, int cap = 0);
+// [dsv4-draft-stats] the drafts the last decode_spec call verified (0: a plain step, or DSpark off); lookup (optional):
+// they were the prompt lookup's, not the drafter's. Accepted = the tokens that call appended beyond the first
+int spec_drafted(Engine* E, bool* lookup = nullptr);
 // check: append n <= MAXR known tokens as one pass (n = 1: the decode path), logits of every row -> out [n][V]
 void forward_rows(Engine* E, const int* t, int n, float* out);
 void set_fuse(Engine* E, int on);

@@ -707,7 +707,7 @@ Server flags (the [common settings](#common-settings) apply too; the main ones a
 | `--route-margin <v>` | off | opt-in approximation ([model page](models/deepseek-v4.1-flash.md#settings)); `0.05` is the tested value; `<= 0` = off; above 1 is refused; also `DSV4_ROUTE_MARGIN` (the flag wins) |
 | `--drop-w <w>` | `0` (exact routing) | experimental, lossy: leaves out the 5th / 6th expert choice when its weight is below `w`; measured worse quality at equal speed; also `DSV4_DROP_W` |
 | `--no-dspark` | off | off-switch: plain decode without the DSpark drafter |
-| `--cache-dir` | `$XDG_CACHE_HOME/qengine/dsv4` or `~/.cache/qengine/dsv4` | derived files of the first start |
+| `--cache-dir` | `$XDG_CACHE_HOME/qengine/dsv4` or `~/.cache/qengine/dsv4` | derived files of the first start, in a folder per model; a drafter's converted experts are a file per drafter in it (`draft_cb3-<key>.bin`). The `draft_cb3.bin` an earlier version made for `dspark.*` is taken over once, at the first start: by a hard link first (nothing is converted again, no second copy is written, the old name stays for the earlier version), by a rename where the file system has no hard links |
 | `--engine-lib` / `QE_DSV4_LIB` | `build_dsv4/libqdsv4.so` | the engine library |
 | `--stats-file` | `~/.cache/qengine/stats-dsv4.json` | persistent counters for the dashboard |
 | `--engine-args "<flags>"` | – | engine flags, below |
@@ -717,12 +717,15 @@ Engine flags through `--engine-args` (an unknown one stops the start with the re
 | flag | default | what it does |
 |---|---|---|
 | `--dspark-dir <dir>` | `<model dir>/../dspark` | the DSpark drafter (`dspark.bin` + `dspark.json`) |
+| `--dspark-name <stem>` | – | the drafter's file stem in that folder: `<stem>.json` + `<stem>.bin`, e.g. `dspark-xs2`. A named drafter always wins, also over a `dspark.bin` + `dspark.json` beside it; without the flag only those two are read (no other file there ever is); a named stem that is missing stops the start (with DSpark on) |
+| `--dspark-iq 0\|1` | `0` | `1`: a drafter whose routed experts are GGUF i-quants (IQ2_XXS, IQ2_S, IQ3_XXS, IQ3_S; gate and up of one type; e.g. `dspark-xs2`, IQ2_XXS) runs them natively in VRAM on the last card (the main model's i-quant kernel; IQ2_XXS: 3.5 GB for the 3 x 128 experts); `0`: such a drafter stops the start with the reason while DSpark is on. Other i-quants (IQ1_S: `dspark-xs`; IQ1_M, the `_XS` types) are not supported. An MXFP4 drafter (`dspark.*`) runs the cb3 path either way, and the cb3 switches `DSV4_NODMOE8` / `DSV4_NODMOEG` do nothing on the i-quant path. With `--no-dspark` no drafter problem stops the start (one warning). `DSV4_DSPARK_IQCHK=1` (debug) checks the first block of each draft stage against an fp32 reference on the host and stops on a difference |
 | `--profile <file>` / `--profile learned` | the shipped `data/dsv4/expert_profile_maya_s.txt` | the expert ranking that seeds the VRAM pool at start; `learned` keeps and reuses a ranking learned from your own traffic (faster on that traffic; greedy text can then change between restarts) |
 | `--cpu-threads N` | `24` | threads of the CPU expert lane (pinned to CPUs 0 .. N-1) and of the prefill CPU path |
 | `--reserve-gb X` | `0.6` | VRAM per card left free after the expert pool; raise it on a card that drives a desktop |
 | `--host-budget-gib X` | `0` (= MemTotal - 26 GiB) | pinned host RAM for expert copies |
 | `--chunk N` | `10240` | prefill tokens per layer pass |
 | `--dspark-tau X` | `0.5` | drafts are verified while the product of their confidences stays at or above this |
+| `--dspark-n N` | `5` | drafts verified per pass at most, `1` to `5` (another value stops the start); fewer when `--dspark-tau` cuts the block |
 
 Environment variables:
 

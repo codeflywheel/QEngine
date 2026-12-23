@@ -18,6 +18,7 @@
 #include <vector>
 
 #include "dsv4.h"
+#include "dspark_fmt.h"   // [dsv4-dspark-iq]
 #include "../steer.h"
 
 using clk = std::chrono::steady_clock;
@@ -97,6 +98,15 @@ int main(int argc, char** argv) {
         else if (a == "--ckpt") o.ckpt = nx();
         else if (a == "--gguf") o.gguf_model = nx();      // release prep [dsv4-rel-gguf]: the whole model from a GGUF dir
         else if (a == "--dspark-dir") o.dspark_dir = nx();
+        else if (a == "--dspark-name") {   // [dsv4-dspark-iq]
+            o.dspark_name = nx();
+            const std::string e = dsv4::dsp_stem_check(o.dspark_name);
+            if (!e.empty()) { fprintf(stderr, "%s\n", e.c_str()); return 2; }
+        }
+        else if (a == "--dspark-iq") {   // [dsv4-dspark-iq]
+            const std::string e = dsv4::dsp_parse_iq(nx(), &o.dspark_iq);
+            if (!e.empty()) { fprintf(stderr, "%s\n", e.c_str()); return 2; }
+        }
         else if (a == "--cache-dir") o.cache_dir = nx();
         else if (a == "--profile") o.profile = nx();
         else if (a == "--ids") { ids_file = nx(); g_ids_arg = i; }
