@@ -12,7 +12,8 @@ false, time-sliced concurrency (4 requests at once, every reply exact, switches 
 the shared system-part hint, response_format JSON, tool_choice none / required / named, the thinking budget,
 max_tokens caps, /api/stats engine.dsv4 + qetop's DSV4 panel, one-at-a-time with --tier-reset (and the tier reset per
 request), the draft counters per request (timings draft_n / draft_n_accepted from qe_draft_stats, also for four
-requests served in turns).
+requests served in turns), --first-slice new / waiting (the pass after a chunked prompt's prefill beside a decode),
+--prefill-band-ms (a prompt's calls stopped at band cuts, --prefill-band-passes decode passes between two bands).
 """
 import json
 import os
@@ -124,6 +125,7 @@ class FakeCLib:
                       "end_request": 0, "trim": 0, "set_live": 0}
         self.hints, self.parts, self.samp = [], [], []
         self.follows = []
+        self.order = []   # [dsv4-first-slice] ("start" | "part" | "step", tokens of the conversation the call ran on), in order
         self.dst, self.dslot = {}, -1   # [dsv4-draft-stats] per server slot [steps, drafted, accepted, 0, 0]; the bound slot
         self.lock = threading.Lock()
         self.replies = {}
@@ -176,17 +178,61 @@ class FakeCLib:
     def set_sampling(self, t, p, k, m, seed):
         self.samp.append((t, p, k, m, seed))
 
+    # [dsv4-pf-band] a call made with a budget stops BAND_CUTS times (answers -7) before it runs; 0 = a library without
+    # bands (has_band false: the server never sets a budget)
+    BAND_CUTS = 0
+    budget, band, more = 0, None, False
+
+    @property
+    def has_band(self):
+        return self.BAND_CUTS > 0
+
+    def band_budget(self, ms):
+        self.budget = ms
+
+    def _cut(self, kind, args):
+        b, self.budget, self.more = self.budget, 0, False
+        if b > 0 and self.BAND_CUTS > 0 and self.band is None:
+            self.band, self.more = [kind, args, self.BAND_CUTS - 1], True
+            self.order.append(("band", len(args[0])))
+            self._save_held()   # (the engine holds a half pass: nothing reusable)
+            return True
+        return False
+
+    def prefill_more(self):
+        b, self.budget = self.budget, 0
+        kind, args, left = self.band
+        if b > 0 and left > 0:
+            self.band[2] -= 1
+            self.more = True
+            self.order.append(("band", len(args[0])))
+            return -7, 0
+        self.band = None
+        if kind == "start":
+            t, r = self.start(*args)
+            return t, r
+        return 0, self.prefill_part(*args)
+
+    def prefill_drop(self):
+        self.band = None
+
     def start(self, ids, cache=True):
+        if self._cut("start", (ids, cache)):
+            return -7, 0
         with self.lock:
             self.calls["start"] += 1
+            self.order.append(("start", len(ids)))
             self.hints.append(self.hint)
             r = self._feed(ids, False)
             self.toks, self.next = list(ids), self.tok_at(list(ids))
             return self.next, r
 
     def prefill_part(self, ids, follow=0):
+        if self._cut("part", (ids, follow)):
+            return 0
         with self.lock:
             self.calls["prefill_part"] += 1
+            self.order.append(("part", len(ids)))
             self.parts.append(len(ids))
             self.follows.append(follow)   # [dsv4-xcall]
             self.hints.append(self.hint)
@@ -234,6 +280,7 @@ class FakeCLib:
     def step(self, cap=32):
         with self.lock:
             self.calls["step"] += 1
+            self.order.append(("step", len(self.toks)))
             time.sleep(self.PASS_S)
             if self.next < 0 or len(self.toks) + 16 > self.max_ctx:
                 return []
@@ -805,6 +852,60 @@ def main():
     check("tier-reset: one at a time", gen2.engine.counters["switches"] == 0 and len(gen2.engine.slots) == 1 and f2.calls["end_request"] == 2,
           (gen2.engine.counters, f2.calls["end_request"]))
     check("tier-reset: no shared prefix hint", not any(f2.hints), f2.hints)
+    # 15. --first-slice: who decodes first after a prompt's prefill beside a decoding request  [dsv4-first-slice]
+    for mode in ("new", "waiting"):
+        gen2.stop_requests()
+        app2, gen2, c2, f2 = make(["--first-slice", mode])
+        c = c2
+        res.clear()
+        th = threading.Thread(target=long1)
+        th.start()
+        t1 = time.time()
+        while f2.calls["step"] < 4 and time.time() - t1 < 10:   # (the long reply is decoding)
+            time.sleep(0.005)
+        st, d = chat(c, [sysm, {"role": "user", "content": "Hello?"}], reasoning_effort="none", max_tokens=64, temperature=0)
+        th.join()
+        od = list(f2.order)
+        # the new prompt (> 1,000 tokens) came in chunks; its last prefill call is its dsv4_start. The pass after it runs
+        # on the long reply's conversation (under 1,000 tokens with its reply) or on the new one's
+        last = max((i for i, e in enumerate(od) if e[0] == "start" and e[1] > 1000), default=-1)
+        nxt = next((e for e in od[last + 1:] if e[0] == "step"), None) if last >= 0 else None
+        check(f"first-slice {mode}: the pass after the prefill",
+              nxt is not None and any(e[0] == "part" for e in od[:last]) and (nxt[1] < 1000) == (mode == "waiting"),
+              (last, nxt, [e for e in od if e[0] != "step"]))
+        check(f"first-slice {mode}: both replies", st == 200 and 9 in res and
+              d["choices"][0]["message"]["content"] == want_text("", False) and
+              res[9]["choices"][0]["finish_reason"] in ("length", "stop"), (d.get("choices", d), res.get(9, {}).get("choices")))
+    # 16. --prefill-band-ms: a prompt's calls stop at band cuts beside a decoding request; between two bands the decoder
+    # gets --prefill-band-passes passes (app.py's dec_left from the adapter's band_turns)  [dsv4-pf-band]
+    gen2.stop_requests()
+    FakeCLib.BAND_CUTS = 2
+    try:
+        app2, gen2, c2, f2 = make(["--prefill-band-ms", "500", "--prefill-band-passes", "2"])
+    finally:
+        FakeCLib.BAND_CUTS = 0
+    f2.BAND_CUTS = 2
+    c = c2
+    res.clear()
+    th = threading.Thread(target=long1)
+    th.start()
+    t1 = time.time()
+    while f2.calls["step"] < 4 and time.time() - t1 < 10:
+        time.sleep(0.005)
+    st, d = chat(c, [sysm, {"role": "user", "content": "Hello?"}], reasoning_effort="none", max_tokens=64, temperature=0)
+    th.join()
+    od = list(f2.order)
+    gaps = []   # decode passes after each cut, up to the next prefill call
+    for i, e in enumerate(od):
+        if e[0] == "band":
+            k = i + 1
+            while k < len(od) and od[k][0] == "step":
+                k += 1
+            gaps.append(k - i - 1)
+    check("bands: the prompt's calls stopped at cuts", len(gaps) >= 2, [e for e in od if e[0] != "step"])
+    check("bands: 2 decode passes between two bands", gaps and max(gaps) == 2 and all(g <= 2 for g in gaps), gaps)
+    check("bands: both replies", st == 200 and 9 in res and d["choices"][0]["message"]["content"] == want_text("", False) and
+          res[9]["choices"][0]["finish_reason"] in ("length", "stop"), (d.get("choices", d), res.get(9, {}).get("choices")))
     print(f"{len(FAILS)} failed {FAILS} in {time.time() - t0:.1f} s")
     return 1 if FAILS else 0
 

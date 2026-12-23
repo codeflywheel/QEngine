@@ -60,6 +60,22 @@ struct H {
     int live = 0;               // [dsv4-rel6-sched] the held conversation belongs to a request in service (its id), 0 = none
     int pfx_hint = 0;           // [dsv4-rel6-xprefix] the next start's shared prefix length (the system part), 0 = none
     int pf_follow = 0;          // [dsv4-xcall] the next dsv4_prefill_part: prompt tokens later prefill calls still feed
+    int pf_band_ms = 0;         // [dsv4-pf-band] the next dsv4_start / dsv4_prefill_part / dsv4_prefill_more: its band budget
+    // [dsv4-pf-band] the prompt call whose prefill stopped at a band cut (one at a time): what that call's end needs,
+    // and while another conversation is active its parked sequence (rid, blob: never an archive entry, which another
+    // prompt could reuse or the archive could drop; a half pass is no state anyone else may continue)
+    struct Band {
+        bool on = false, part = false;
+        std::vector<int> ids;       // the call's prompt
+        int k_reused = 0, src = 0;  // its reuse (reported) and the archive source it ends with
+        int rid = 0;                // parked: the engine's id (0 = the active sequence)
+        std::vector<uint8_t> blob;
+        std::vector<Pic> pics;      // [dsv4-vision] its pictures
+        SteerSel sel;               // [dsv4-steer] its steering
+    } band;
+    // [dsv4-pf-band] not banded: a shared prefix's own part, another band in flight; released; lost here; releases that
+    // finished the pass to keep a hold
+    long band_n[5] = {};
     // [dsv4-vision] pictures. A span's token ids say nothing about its picture (every position is the image token; the
     // rows enter at the embedding layer), so every state carries the pictures it was computed from, by fingerprint and
     // position, and serves a prompt only as far as the pictures agree (src/dsv4/dsv4_reuse.h; fingerprints in
@@ -172,9 +188,48 @@ void arch_pressure(H* h) {
     if (h->e) seq_res_hostinfo(h->e, nullptr, &cmb, nullptr);
     if (cmb > 0 && (arch_host(h) + cmb * 1e6) / (double)(1 << 30) > h->arch_cap_gib) seq_res_trim(h->e);
 }
+// [dsv4-pf-band] no conversation is held (the engine moved to another sequence or holds a half pass)
+void hold_clear(H* h) {
+    h->toks.clear();
+    h->next = -1;
+    h->snap.clear();
+    h->held.clear();
+    h->live = 0;
+}
+// [dsv4-pf-band] the call in flight is over or lost: no band, the engine holds none
+void band_lost(H* h) {
+    if (prefill_band(h->e)) prefill_drop(h->e);
+    h->band = H::Band();
+}
+// [dsv4-pf-band] the active sequence is a band's: parked into the band slot (not the archive). true = it was (or it is
+// gone: a park that failed drops the band, logged; the call then answers -8)
+bool band_park(H* h) {
+    if (!h->band.on || h->band.rid || prefill_band(h->e) != 1) return false;
+    int rid = 0;
+    try {
+        rid = seq_park(h->e, h->band.blob);
+    } catch (const std::bad_alloc&) {
+        rid = 0;
+    }
+    if (rid == 0) {
+        fprintf(stderr, "[dsv4] prefill band: its sequence could not be parked: dropped (the prompt starts again)\n");
+        prefill_drop(h->e);
+        h->band.blob.clear();
+        h->band.rid = -1;   // (lost: dsv4_prefill_more answers -8)
+    } else {
+        h->band.rid = rid;
+    }
+    h->toks.clear();
+    h->next = -1;
+    h->snap.clear();
+    h->held.clear();
+    h->live = 0;
+    return true;
+}
 // the active sequence into the archive (before the engine moves to another one). Entries it supersedes (a prefix of
 // it) go; LRU entries make room; a save that cannot fit even with the archive empty evicts nothing and is skipped
 void arch_save_active(H* h, int skip_rid = 0) {
+    if (band_park(h)) return;   // [dsv4-pf-band]
     if (h->arch_cap_gib <= 0 || h->toks.empty()) return;
     std::vector<int> seq = h->toks;
     arch_pressure(h);
@@ -364,6 +419,9 @@ static int start_impl(H* h, const int* ids, int n, int* reuse_out, bool part) {
     static const bool noxcall = getenv("DSV4_NOXCALL") != nullptr;   // off-switch
     const int follow = part && !noxcall ? h->pf_follow : 0;
     h->pf_follow = 0;
+    const int band_ms = h->band.on ? 0 : h->pf_band_ms;   // [dsv4-pf-band] one shot; one band at a time
+    if (h->band.on && h->pf_band_ms > 0) h->band_n[1]++;
+    h->pf_band_ms = 0;
     if (n < 1 || n + 16 > h->o.maxctx) return -1;   // (before anything moves: the held sequence stays)
     // [dsv4-vision] -6: a token id outside the vocabulary, or pictures that do not sit on this prompt's image tokens
     if (const std::string bad = prompt_check(h, ids, n, !part); !bad.empty()) {
@@ -529,6 +587,7 @@ static int start_impl(H* h, const int* ids, int n, int* reuse_out, bool part) {
     set_images(h->e, h->held);
     const int k_reused = k;   // (reported: the shared part fed here is not reused)
     if (shared_seen && k < hint) {   // [dsv4-rel6-xprefix] the shared part on its own (its prefill ends there: every layer valid)
+        if (band_ms > 0) h->band_n[0]++;   // [dsv4-pf-band] (that part is prefilled without cuts: counted)
         std::vector<int> pre(ids + k, ids + hint);
         (void)prefill(h->e, pre);
         h->toks.insert(h->toks.end(), pre.begin(), pre.end());
@@ -567,7 +626,26 @@ static int start_impl(H* h, const int* ids, int n, int* reuse_out, bool part) {
     std::vector<int> rest(ids + k, ids + n);
     static const bool nopesnap = getenv("DSV4_NOPESNAP") && atoi(getenv("DSV4_NOPESNAP")) == 1;   // off-switch
     if (!nopesnap && !part) snap_mark(h->e, n - 1);   // [dsv4-srv-pesnap] this prompt's end state (n - 1 >= k: rest >= 1 token)
-    const int t = prefill(h->e, rest, nullptr, nullptr, follow);
+    const int t = prefill(h->e, rest, nullptr, nullptr, follow, band_ms);
+    if (t == kPfMore) {   // [dsv4-pf-band] the pass stopped at a cut: dsv4_prefill_more continues this call
+        H::Band& B = h->band;
+        B = H::Band();
+        B.on = true;
+        B.part = part;
+        B.ids.assign(ids, ids + n);
+        B.k_reused = k_reused;
+        B.src = k_reused == 0 ? 0 : h->last_src == 3 ? 3 : k_reused == P && P > 0 ? 2 : 1;
+        B.pics = h->held;
+        B.sel = h->hsel;
+        h->toks.clear();   // (no reusable hold while the pass is half done)
+        h->next = -1;
+        h->snap.clear();
+        h->held.clear();
+        h->live = 0;
+        h->last_src = B.src;
+        if (reuse_out) *reuse_out = k_reused;
+        return kPfMore;
+    }
     h->toks.insert(h->toks.end(), rest.begin(), rest.end());
     h->next = part ? -1 : t;   // [dsv4-rel6-sched] a prompt part: every token fed, nothing pending (the next part extends it)
     if (snap_pos(h->e) == n - 1) h->snap.assign(ids, ids + n - 1);
@@ -769,6 +847,203 @@ int dsv4_prefill_part(void* p, const int* ids, int n, int* reuse_out) { return s
 // dsv4_start calls (not by a step): its tail may skip layers 21-39 (the cone across chunks, order-only as within one
 // call). A wrong count costs a re-prefill of the held tokens, never a wrong state. DSV4_NOXCALL=1 off
 void dsv4_prefill_follow(void* p, int n) { ((H*)p)->pf_follow = std::max(0, n); }
+// [dsv4-pf-band] banded prefill. dsv4_prefill_budget(ms): the next dsv4_start / dsv4_prefill_part / dsv4_prefill_more may
+// stop its prefill pass at a layer boundary of the pass's band plan (bands of about ms of modelled time; one shot, 0 =
+// no cut; ignored while another call's band is in flight). A call that stopped returns -7 (more): its prompt is
+// neither held nor reusable, *reuse_out already says what it reused, and only dsv4_prefill_more continues it; between
+// the two any other call may run (dsv4_resume and dsv4_step of other conversations, other prompts): the band's
+// sequence is parked aside, never in the archive. dsv4_prefill_more returns what the call would have (the first
+// token of a dsv4_start, 0 for a part), -7 again, -2 (no VRAM for its context; no hold), -5 (the abort flag: no hold),
+// -8 (the band was lost: its parked K/V dropped under memory pressure or not parked: the prompt starts again from
+// what the cache holds), -1 (no band in flight). dsv4_prefill_drop: the band goes (a cancelled request)
+void dsv4_prefill_budget(void* p, int ms) { ((H*)p)->pf_band_ms = std::max(0, ms); }
+// [dsv4-pf-band] the stopped pass's first position (the positions held before it: a cancel then keeps them), -1 = no
+// band in flight
+int dsv4_prefill_band_pos(void* p) { return ((H*)p)->band.on ? prefill_band_pos(((H*)p)->e) : -1; }
+// [dsv4-pf-band] the rows buffer at start (a server with --prefill-band-ms): mib > 0 that size, < 0 DSV4_PFBAND_ROWS_MIB
+// (default 400: the rows of a ~4,700-row pass), 0 none. The first band then does not pin it inside its gap
+void dsv4_prefill_band_reserve(void* p, int mib) {
+    H* h = (H*)p;
+    h->wait();
+    if (mib < 0) {
+        mib = 400;
+        if (const char* v = getenv("DSV4_PFBAND_ROWS_MIB")) {
+            char* e = nullptr;
+            const long x = strtol(v, &e, 10);
+            if (e != v && *e == 0 && x >= 0 && x <= (1 << 20)) mib = (int)x;
+            else fprintf(stderr, "[dsv4] DSV4_PFBAND_ROWS_MIB=%s ignored (MiB, 0 .. 1048576)\n", v);
+        }
+    }
+    if (mib > 0) prefill_band_reserve(h->e, (size_t)mib << 20);
+}
+// [dsv4-pf-band] out[n] (n <= 8) = bands yielded, calls banded, bands lost, calls not banded for
+// their held part (DSV4_PFBAND_MAX_HELD), cancels between bands that finished the pass to keep a hold (the abort flag in
+// a continuation, or a release between two calls; a release of a pass at 0 is only a release), prompts whose shared prefix
+// part ran without cuts, calls not banded because another band was in flight, bands released between two calls.
+// Returns the number written
+int dsv4_band_info(void* p, long* out, int n) {
+    H* h = (H*)p;
+    long e[5] = {};
+    prefill_band_counts(h->e, e);
+    const long v[8] = {e[0], e[1], e[2] + h->band_n[3], e[3], e[4] + h->band_n[4], h->band_n[0], h->band_n[1], h->band_n[2]};
+    const int k = std::max(0, std::min(n, 8));
+    for (int i = 0; i < k; i++) out[i] = v[i];
+    return k;
+}
+static int more_finish(H* h, int t) {   // the call's end, as start_impl's
+    H::Band B = std::move(h->band);
+    h->band = H::Band();
+    const int n = (int)B.ids.size();
+    h->toks = B.ids;   // (the engine holds the whole prompt now)
+    h->held = B.pics;
+    h->hsel = B.sel;
+    h->next = B.part ? -1 : t;
+    if (snap_pos(h->e) == n - 1) h->snap.assign(B.ids.begin(), B.ids.end() - 1);
+    else h->snap.clear();
+    h->live = 0;
+    h->last_src = B.src;
+    return B.part ? 0 : t;
+}
+static int more_impl(H* h, int bms) {
+    H::Band& B = h->band;
+    if (B.rid < 0) {   // (its park failed)
+        h->band_n[3]++;
+        band_lost(h);
+        hold_check(h);
+        return -8;
+    }
+    if (B.rid > 0) {   // parked: the active conversation goes to the archive, the band's sequence comes back
+        arch_save_active(h);
+        // review band F4: a save that was skipped (no room, a failed park) left h's view of the held conversation as it
+        // was, while the unpark below replaces the engine's sequence: no hold stays, whatever happens next
+        hold_clear(h);
+        apply(h, B.sel);
+        const int rid = B.rid;
+        const int lr = seq_unpark(h->e, B.blob, rid);
+        B.blob.clear();
+        B.rid = 0;
+        if (lr < 0 || prefill_band(h->e) != 1) {
+            fprintf(stderr, "[dsv4] prefill band: its parked sequence did not come back (%s): the prompt starts again\n",
+                    lr == -4 ? "no VRAM for its rows now" : "its K/V was dropped under memory pressure");
+            h->band_n[3]++;
+            band_lost(h);
+            reset(h->e);
+            hold_clear(h);
+            return -8;
+        }
+        set_images(h->e, B.pics);   // [dsv4-vision] (the unpark's reset emptied the engine's list)
+    } else if (prefill_band(h->e) != 1) {   // (the engine dropped it: a reset)
+        band_lost(h);
+        hold_check(h);
+        return -8;
+    }
+    h->hsel = B.sel;
+    apply(h, B.sel);
+    const int t = prefill_resume(h->e, bms);
+    if (t == kPfMore) {
+        hold_clear(h);   // (as start_impl's -7: the engine holds a half pass, nothing reusable)
+        return kPfMore;
+    }
+    if (t == kPfLost) {   // no buffers for its rows (the engine dropped it and holds nothing)
+        band_lost(h);
+        hold_clear(h);
+        return -8;
+    }
+    if (t == -1 && prefill_band(h->e) == 0 && !B.part) {   // (never expected: no band at the engine)
+        band_lost(h);
+        hold_check(h);
+        return -8;
+    }
+    return more_finish(h, t);
+}
+int dsv4_prefill_more(void* p, int* reuse_out) {
+    H* h = (H*)p;
+    h->wait();
+    const int bms = h->pf_band_ms;
+    h->pf_band_ms = 0;
+    if (!h->band.on) return -1;
+    if (reuse_out) *reuse_out = h->band.k_reused;
+    try {
+        return more_impl(h, bms);
+    } catch (const CtxNoRoom& ex) {   // (prefill_resume dropped the band and reset the engine: no hold)
+        fprintf(stderr, "[dsv4] request failed: %s\n", ex.what());
+        band_lost(h);
+        hold_check(h);
+        snap_mark(h->e, 0);
+        h->next = -1;
+        h->snap.clear();
+        h->live = 0;
+        h->last_src = 0;
+        return -2;
+    } catch (const PrefillAborted&) {
+        // [srv-disconnect] between two bands: no hold (the engine was reset). At a later chunk start of the same call:
+        // the engine holds the prefix done (no band any more), which stays a reusable hold, as start_safe keeps it
+        const std::vector<Pic> pics = h->band.pics;
+        const SteerSel sel = h->band.sel;
+        band_lost(h);
+        const std::vector<int>& et = engine_tokens(h->e);
+        if (!et.empty() && (int)et.size() == engine_pos(h->e)) {
+            h->toks = et;
+            h->held = pics;
+            h->hsel = sel;
+        } else {
+            reset(h->e);
+            h->toks.clear();
+            h->held.clear();
+        }
+        snap_mark(h->e, 0);
+        h->next = -1;
+        h->snap.clear();
+        h->live = 0;
+        h->last_src = 0;
+        return -5;
+    } catch (...) {   // review band F10: any other failure: no band, no hold, then the error goes on as elsewhere
+        band_lost(h);
+        reset(h->e);
+        hold_clear(h);
+        throw;
+    }
+}
+void dsv4_prefill_drop(void* p) {
+    H* h = (H*)p;
+    h->wait();
+    if (!h->band.on) return;
+    h->band_n[2]++;
+    // a pass after a held part (the conversation the prompt extends, earlier chunks of the call)
+    // finishes without cuts and the call's tokens stay held, as start_safe keeps a cancelled prompt's prefix; the layers
+    // below the cut hold rows past the held part, so there is no shorter hold to fall back to. A pass at 0: dropped
+    const int s = prefill_band_pos(h->e);
+    if (s > 0 && h->band.rid >= 0) {
+        fprintf(stderr, "[dsv4] prefill band: released between two bands: the pass finishes, %d held positions stay\n", s);
+        try {
+            const int r = more_impl(h, 0);
+            if (r >= 0 || r == -1) {
+                h->live = 0;
+                h->band_n[4]++;   // (a release that finished the pass to keep a hold: counted with the cancels)
+                return;
+            }
+        } catch (const std::exception& ex) {
+            fprintf(stderr, "[dsv4] prefill band: finishing the released pass failed (%s): no hold\n", ex.what());
+            band_lost(h);
+            reset(h->e);
+            hold_clear(h);
+            return;
+        }
+        if (!h->band.on) return;   // (lost: band_lost ran, nothing held)
+    } else {
+        fprintf(stderr, "[dsv4] prefill band: released between two bands: dropped (%s)\n",
+                h->band.rid < 0 ? "its park had failed" : "a pass at position 0: nothing held before it");
+    }
+    const bool active = h->band.rid == 0;
+    band_lost(h);   // (active: the engine is reset with it)
+    if (active) {
+        h->toks.clear();
+        h->next = -1;
+        h->snap.clear();
+        h->held.clear();
+        h->live = 0;
+    }
+}
 // [dsv4-rel6-sched] time-sliced service: make the conversation whose tokens + pending next token are exactly ids[0, n)
 // the active one, without any prefill: the next dsv4_step feeds the pending token as if the conversation had never
 // left (the held one goes to the archive). 1 = active (held already, or restored from the archive), 0 = not there
@@ -910,6 +1185,7 @@ int dsv4_set_next(void* p, int t) {
     H* h = (H*)p;
     h->wait();
     if (h->next >= 0 || t < 0 || t >= V) return 0;
+    if (h->band.on && h->band.rid == 0) return 0;   // [dsv4-pf-band] the active sequence is half a pass
     h->next = t;
     return 1;
 }
@@ -918,6 +1194,7 @@ int dsv4_pos(void* p) { return (int)((H*)p)->toks.size(); }
 // conversation's next turn). Archive off / a save that did not fit: tried once per held length, nothing logged again
 // (review M1). A hold the C API already dropped (failed trim) is released in the engine.
 static void park_for_giveback(H* h, const char* why) {
+    if (h->band.on) return;   // [dsv4-pf-band] a call in flight (its band active or parked): not between requests
     if (h->toks.empty()) {
         reset(h->e);
         return;
@@ -983,6 +1260,7 @@ void dsv4_set_nocache(void* p) { ((H*)p)->nocache = 1; }
 void dsv4_reset(void* p) {
     H* h = (H*)p;
     h->wait();
+    band_lost(h);   // [dsv4-pf-band]
     reset(h->e);
     h->toks.clear();
     h->next = -1;

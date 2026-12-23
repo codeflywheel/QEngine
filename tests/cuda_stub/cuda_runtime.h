@@ -10,3 +10,4 @@
 typedef int cudaError_t;
 enum { cudaSuccess = 0 };
 inline const char* cudaGetErrorString(cudaError_t) { return "(cuda stub)"; }
+inline const char* cudaGetErrorName(cudaError_t) { return "(cuda stub)"; }   // [dsv4-pf-band] (gpu_diag.h, the C API unit)

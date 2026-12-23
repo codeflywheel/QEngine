@@ -37,6 +37,9 @@ GIB = 1 << 30
 # same tokens as one masked step per token; sampled replies keep the masked steps: review M1).
 # QE_DSV4_GRAM_PASS=0: one masked step per token (the path before)
 GRAM_PASS = os.environ.get("QE_DSV4_GRAM_PASS", "1") != "0"
+# [dsv4-pf-band] dsv4_start / dsv4_prefill_part / dsv4_prefill_more: the call stopped at a band cut (more), the band
+# was lost (its parked K/V dropped under memory pressure: the prompt starts again)
+BAND_MORE, BAND_LOST = -7, -8
 
 
 def mem_available():
@@ -92,6 +95,23 @@ class CLib:
         if self.has_follow:
             L.dsv4_prefill_follow.restype = None
             L.dsv4_prefill_follow.argtypes = [ctypes.c_void_p, ctypes.c_int]
+        self.has_band = all(hasattr(L, f) for f in ("dsv4_prefill_budget", "dsv4_prefill_more", "dsv4_prefill_drop"))
+        if self.has_band:   # [dsv4-pf-band]
+            L.dsv4_prefill_budget.restype = None
+            L.dsv4_prefill_budget.argtypes = [ctypes.c_void_p, ctypes.c_int]
+            L.dsv4_prefill_more.restype = ctypes.c_int
+            L.dsv4_prefill_more.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_int)]
+            L.dsv4_prefill_drop.restype = None
+            L.dsv4_prefill_drop.argtypes = [ctypes.c_void_p]
+            # (not `args`: that is __init__'s argument string, dsv4_create's input below)
+            for fname, rtype, atypes in (("dsv4_prefill_band_reserve", None, [ctypes.c_void_p, ctypes.c_int]),
+                                         ("dsv4_prefill_band_pos", ctypes.c_int, [ctypes.c_void_p])):
+                if hasattr(L, fname):
+                    getattr(L, fname).restype = rtype
+                    getattr(L, fname).argtypes = atypes
+            if hasattr(L, "dsv4_band_info"):
+                L.dsv4_band_info.restype = ctypes.c_int
+                L.dsv4_band_info.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_long), ctypes.c_int]
         self.has_pfx = hasattr(L, "dsv4_set_prefix_hint")   # [dsv4-rel6-xprefix]
         if self.has_pfx:
             L.dsv4_set_prefix_hint.argtypes = [ctypes.c_void_p, ctypes.c_int]
@@ -192,12 +212,15 @@ class CLib:
         v = (ctypes.c_double * 4)()
         return list(v) if self.L.dsv4_vision_stats(self.h, v) else None
 
+    more = False   # [dsv4-pf-band] the last start / prefill_part / prefill_more stopped at a band cut (it answered -7)
+
     def start(self, ids, cache=True):
         if not cache:   # [dsv4-rel1-arch] cache_prompt false: no reuse for this request
             self.L.dsv4_set_nocache(self.h)
         a = (ctypes.c_int * len(ids))(*ids)
         reuse = ctypes.c_int(0)
         t = self._armed(self.L.dsv4_start, self.h, a, len(ids), ctypes.byref(reuse))
+        self.more = t == BAND_MORE
         if t == -2:
             self._lost()
         if t == -5:
@@ -271,6 +294,7 @@ class CLib:
         a = (ctypes.c_int * len(ids))(*ids)
         reuse = ctypes.c_int(0)
         r = self._armed(self.L.dsv4_prefill_part, self.h, a, len(ids), ctypes.byref(reuse))
+        self.more = r == BAND_MORE   # [dsv4-pf-band]
         if r == -2:
             self._lost()
         if r == -5:
@@ -278,9 +302,41 @@ class CLib:
         if r == -6:   # [dsv4-vision] as in start()
             raise RuntimeError("the engine refused the prompt: a token id outside the vocabulary, or pictures that do not "
                                "sit on its image tokens (see the server log)")
-        if r < 0:
+        if r < 0 and not self.more:
             raise RuntimeError("context overflow")
         return reuse.value
+
+    def band_budget(self, ms):   # [dsv4-pf-band] the next start / prefill_part / prefill_more may stop at a band cut
+        self.L.dsv4_prefill_budget(self.h, max(0, int(ms)))
+
+    def prefill_more(self):
+        """[dsv4-pf-band] the call that stopped at a band cut goes on -> (what it returns: the first token of a start, 0
+        for a part, BAND_MORE again, BAND_LOST = the band is gone, the prompt starts again; reuse)"""
+        reuse = ctypes.c_int(0)
+        r = self._armed(self.L.dsv4_prefill_more, self.h, ctypes.byref(reuse))
+        self.more = r == BAND_MORE
+        if r == -2:
+            self._lost()
+        if r == -5:
+            self._cancelled()
+        return r, reuse.value
+
+    def prefill_drop(self):   # [dsv4-pf-band] the band in flight goes (its request was released)
+        self.L.dsv4_prefill_drop(self.h)
+
+    def band_reserve(self):   # [dsv4-pf-band] the rows buffer now (DSV4_PFBAND_ROWS_MIB, default 400 MiB)
+        if hasattr(self.L, "dsv4_prefill_band_reserve"):
+            self.L.dsv4_prefill_band_reserve(self.h, -1)
+
+    def band_pos(self):   # [dsv4-pf-band] the stopped pass's first position (-1: no band in flight)
+        return self.L.dsv4_prefill_band_pos(self.h) if hasattr(self.L, "dsv4_prefill_band_pos") else -1
+
+    def band_info(self):   # [dsv4-pf-band] dsv4_band_info's 8 counters (zeros from an older library)
+        if not hasattr(self.L, "dsv4_band_info"):
+            return [0] * 8
+        v = (ctypes.c_long * 8)()
+        n = self.L.dsv4_band_info(self.h, v, 8)
+        return [int(v[i]) if i < n else 0 for i in range(8)]
 
     def archive_info(self):   # [dsv4-rel1-arch] (entries, bytes, last start's source, [saved, loaded, dropped, skipped])
         b, src, c = ctypes.c_double(0), ctypes.c_int(0), (ctypes.c_long * 4)()
@@ -374,7 +430,7 @@ class _Seq:
     """One virtual slot: a request in service."""
     __slots__ = ("ids", "jid", "hint", "fed", "reuse", "first", "out", "samp", "sw", "limit", "done", "served",
                  "cache", "mask", "sio", "constrained", "ban", "pf_s", "trim_ok", "rng", "banmask", "trim_lost", "check",
-                 "gbuf", "abort", "steer", "mm")
+                 "gbuf", "abort", "steer", "mm", "band", "band_lost")
 
     def __init__(self, ids, jid, hint, limit):
         self.ids, self.jid, self.hint = list(ids), jid, hint
@@ -389,6 +445,8 @@ class _Seq:
         self.check, self.gbuf = None, None   # [dsv4-rel8-optgram] the grammar checker; its mask scratch
         self.steer = None        # [dsv4-steer] the request's steering selection (set_steering before start_begin)
         self.mm = None           # [dsv4-vision] the request's pictures [(start, width, height, rgb, fingerprint)] (start_begin)
+        self.band = None         # [dsv4-pf-band] its prefill call stopped at a band cut: ("part", chunk) or ("start",)
+        self.band_lost = False   # [dsv4-pf-band] a band of it was lost: no budget for it again
 
 
 class Dsv4Engine(SteeringMixin):
@@ -426,6 +484,39 @@ class Dsv4Engine(SteeringMixin):
         # review rel6 M3: --tier-reset promises greedy text independent of other requests: only one at a time keeps it
         self.sched = c.has_sched and a.archive_gib > 0 and not a.serial and not a.tier_reset
         print(f"[dsv4] requests: {'time-sliced (prompt chunks of %d tokens, decode slices of %d passes, up to %d in service)' % (a.prefill_chunk, a.slice_passes, a.max_active) if self.sched else 'one at a time'}", flush=True)
+        # [dsv4-first-slice] who decodes first after a prompt's prefill: "new" = the new request (it holds the engine: no
+        # switch), "waiting" = the requests that got no token while it was prefilled, one slice each, then the new one
+        fs = getattr(a, "first_slice", None) or "new"
+        if fs not in ("new", "waiting"):
+            raise ValueError(f"--first-slice {fs!r}: new or waiting")
+        self.waiting_first = self.sched and fs == "waiting"
+        if self.waiting_first:
+            print("[dsv4] after a prompt's prefill the requests that waited decode first, one slice each (--first-slice waiting)",
+                  flush=True)
+        # [dsv4-pf-band] --prefill-band-ms N: beside requests that can decode, a prompt's prefill pass may stop at layer
+        # boundaries (bands of about N ms); between two bands each of them decodes --prefill-band-passes passes
+        bm = int(getattr(a, "prefill_band_ms", 0) or 0)
+        bp = getattr(a, "prefill_band_passes", None)
+        bp = 4 if bp is None else int(bp)
+        if bm < 0 or 0 < bm < 100:   # (a band under 100 ms would cost more in yields than it saves in gap)
+            raise ValueError(f"--prefill-band-ms {bm}: 0 (off) or at least 100")
+        if bp < 1:
+            raise ValueError(f"--prefill-band-passes {bp}: 1 or more")
+        # (review band F8: the decoders' slices between two bands are app.py's --prefill-turns slices, which run with
+        # prompt chunks on and a decode share; without them nobody would decode between two bands)
+        turns_ok = (getattr(a, "prefill_turns", "slices") == "slices" and int(getattr(a, "prefill_chunk", 0) or 0) > 0
+                    and float(getattr(a, "prefill_share", 0.5) or 0) > 0)
+        self.band_ms = bm if self.sched and getattr(c, "has_band", False) and turns_ok else 0
+        self.band_pass_n = bp
+        self.band_slot = None   # the slot whose prefill call stopped at a band cut (one at a time)
+        if bm and not self.band_ms:
+            print("[dsv4] --prefill-band-ms: off (needs the time-sliced mode, --prefill-turns slices, --prefill-chunk > 0, "
+                  "--prefill-share > 0 and a library with dsv4_prefill_more)", flush=True)
+        elif self.band_ms:
+            print(f"[dsv4] banded prefill: beside decoding requests a prompt's prefill pass stops at layer boundaries "
+                  f"(bands of about {self.band_ms} ms); {bp} decode passes per request between two bands", flush=True)
+            if hasattr(c, "band_reserve"):   # (measured: pinned inside the first band it cost that band's gap ~0.2 s)
+                c.band_reserve()
         self.max_t = self.max_t_engine = c.max_ctx
         self.pool_tokens = c.max_ctx
         self.kv_in_ram = False
@@ -582,6 +673,9 @@ class Dsv4Engine(SteeringMixin):
     def reset(self):
         self.c.L.dsv4_reset(self.h)
         self.held = None
+        self.band_slot = None   # [dsv4-pf-band] (the library dropped it)
+        for x in self.seqs.values():
+            x.band = None
 
     def close(self):
         self.mm_close()   # [dsv4-vision] no encode ahead is left inside the library
@@ -799,7 +893,8 @@ class Dsv4Engine(SteeringMixin):
 
     def _prefill_more(self, budget, slot=None):
         """[dsv4-rel6-sched] the next chunk of the slot's prompt; True once the prompt is done (its first token
-        sampled). Alone in service (or the rest fits the budget): the whole rest in one dsv4_start."""
+        sampled). Alone in service (or the rest fits the budget): the whole rest in one dsv4_start. [dsv4-pf-band] A
+        call that stopped at a band cut is continued first (dsv4_prefill_more); False until its last band is done."""
         if slot is None:
             slot = max((i for i, s in self.seqs.items() if s.first is None), key=lambda i: self.seqs[i].jid)
         s = self.seqs[slot]
@@ -810,6 +905,8 @@ class Dsv4Engine(SteeringMixin):
         self._use(s)   # [dsv4-steer]
         if self.held != slot:
             self._apply_sampling(s, False)
+        if s.band is not None:
+            return self._band_more(s, slot)
         others = any(i != slot for i in self.seqs)
         ch = int(budget) if budget and budget > 0 else 0
         if self.sched and others and 0 < ch < (1 << 30):
@@ -821,14 +918,17 @@ class Dsv4Engine(SteeringMixin):
                 if s.reuse is not None:   # review rel6x H1: its own earlier part is reusable for this call
                     c.end_live(s.jid)
                 c.prefix_hint(s.hint)   # [dsv4-rel6-xprefix]
+                self._band_budget(s, slot)
                 tp = time.time()
                 # [dsv4-xcall] what the later calls feed: the rest (a constrained slot's last token goes through a step)
                 r = c.prefill_part(ids[:s.fed + ch], len(ids) - (s.fed + ch) - (1 if s.constrained else 0))
                 s.pf_s += time.time() - tp
-                c.set_live(s.jid)
-                self.held = slot
                 if s.reuse is None:
                     s.reuse = r
+                if self._banded(s, slot, ("part", ch)):
+                    return False
+                c.set_live(s.jid)
+                self.held = slot
                 s.fed += ch
                 self.counters["chunks"] += 1
                 return False
@@ -839,19 +939,31 @@ class Dsv4Engine(SteeringMixin):
         c.prefix_hint(s.hint)
         tp = time.time()
         if s.constrained:   # the first token goes through the mask too: the prompt without its last token, then a
+            self._band_budget(s, slot)   # ([dsv4-pf-band] never set for it: counted)
             r = c.prefill_part(ids[:-1]) if len(ids) > 1 else 0   # constrained step feeds that token
             self.held = slot   # (shared_server review L2: the engine holds this prompt now, also if the masked step raises)
             c.set_next(ids[-1])
             t = self._masked_step(s)
             reuse = r
         else:
+            self._band_budget(s, slot)
             t, reuse = c.start(ids, True)
-            if t >= 0 and s.ban and t in s.ban:   # a banned first token: the prompt's end decoded again through the mask
-                self.held = slot
-                s.out = []
-                self._back_to(s, len(ids))
-                t = self._masked_step(s, s.banmask)
-                self.counters["ban_redo"] = self.counters.get("ban_redo", 0) + 1
+            if self._banded(s, slot, ("start",)):
+                s.pf_s += time.time() - tp
+                if s.reuse is None:
+                    s.reuse = reuse
+                return False
+        return self._start_done(s, slot, t, reuse, tp)
+
+    def _start_done(self, s, slot, t, reuse, tp):
+        """the prompt's prefill is done: t = its first token (a start's, or the masked step's of a constrained slot)"""
+        c, ids = self.c, s.ids
+        if not s.constrained and t >= 0 and s.ban and t in s.ban:   # a banned first token: the prompt's end decoded
+            self.held = slot                                         # again through the mask
+            s.out = []
+            self._back_to(s, len(ids))
+            t = self._masked_step(s, s.banmask)
+            self.counters["ban_redo"] = self.counters.get("ban_redo", 0) + 1
         s.pf_s += time.time() - tp
         if t < 0:
             raise RuntimeError("context overflow")
@@ -864,12 +976,104 @@ class Dsv4Engine(SteeringMixin):
         self.last_src = c.archive_info()[2]
         return True
 
+    # ------------------------------------------------------------------ [dsv4-pf-band] banded prefill
+    def _band_budget(self, s, slot):
+        """the next prefill call of slot may stop at a band cut: --prefill-band-ms, only while another request in service
+        can decode (else nobody waits for the pass), one band at a time, never for a constrained slot (counted) nor for
+        a request whose band was lost (under memory pressure a banded restart could be lost again)"""
+        if self.band_ms <= 0 or s.band_lost or self.band_slot not in (None, slot) or not self._waiters(slot):
+            return
+        if s.constrained:
+            self.counters["bands_not_constrained"] = self.counters.get("bands_not_constrained", 0) + 1
+            return
+        self.c.band_budget(self.band_ms)
+
+    def _banded(self, s, slot, kind):
+        """after a prompt call: it stopped at a band cut (the engine holds its half pass; the next prefill_more of slot
+        continues it). The current decode turn is over: between two bands every decoder gets a whole band slice"""
+        if not getattr(self.c, "more", False):
+            return False
+        s.band = kind
+        self.band_slot = slot
+        self.held = slot
+        if self.turn is not None and self.turn != slot:
+            self.passes = self.band_pass_n
+        self.counters["bands"] = self.counters.get("bands", 0) + 1
+        return True
+
+    def _band_more(self, s, slot):
+        c, kind = self.c, s.band
+        self._band_budget(s, slot)
+        tp = time.time()
+        try:
+            r, reuse = c.prefill_more()
+        except BaseException:   # (-2 / -5 / a fault: the request ends; review band F10: no band stays in the library)
+            s.band, self.band_slot = None, None
+            try:
+                c.prefill_drop()   # (a no-op when the library dropped it already)
+            except Exception as ex:
+                print(f"[dsv4] prefill band: drop after a failed continuation: {ex!r}", flush=True)
+            raise
+        s.pf_s += time.time() - tp
+        self.held = slot
+        if self._banded(s, slot, kind):
+            return False
+        s.band, self.band_slot = None, None
+        if r in (BAND_LOST, -1):   # the band is gone (its parked K/V dropped): the prompt starts again
+            print(f"[dsv4] prefill band of a prompt of {len(s.ids)} tokens lost ({r}): its prefill starts again, without "
+                  "bands", flush=True)
+            self.held = None
+            s.fed = 0
+            s.band_lost = True
+            self.counters["bands_lost"] = self.counters.get("bands_lost", 0) + 1
+            return False
+        if kind[0] == "part":
+            c.set_live(s.jid)
+            s.fed += kind[1]
+            self.counters["chunks"] += 1
+            return False
+        return self._start_done(s, slot, r, reuse, time.time())
+
+    def _band_stats(self):
+        """[dsv4-pf-band] engine.dsv4.bands in /api/stats (the library's counters and the server's)"""
+        keys = ("yielded", "banded", "lost", "not_banded_held", "cancel_finished", "not_banded_shared_prefix",
+                "not_banded_busy", "released")
+        v = self.c.band_info() if getattr(self.c, "has_band", False) and hasattr(self.c, "band_info") else [0] * 8
+        d = dict(zip(keys, v))
+        d.update({"not_banded_constrained": self.counters.get("bands_not_constrained", 0), "budget_ms": self.band_ms,
+                  "passes": self.band_pass_n})
+        return d
+
+    def prefill_pick(self, slots):
+        """[dsv4-pf-band] review band F1: the prompt app.py prefills next among slots (its order: newest last): the one
+        whose pass stopped at a band cut goes on first (a newer prompt waits for that pass), else the newest"""
+        if self.band_slot is not None and self.band_slot in slots:
+            return self.band_slot
+        return slots[-1]
+
+    def band_turns(self, decoders):
+        """[dsv4-pf-band] app.py's dec_left after a prefill call that stopped at a band cut: the loop iterations that
+        only decode before the next prefill call. That call's own iteration runs one decode pass too (app.py's step
+        block follows its prefill block), so --prefill-band-passes x decoders passes = that one + this many; None = no
+        band in flight (app.py's own rule: --slice-passes x decoders)"""
+        if self.band_slot is None:
+            return None
+        return max(0, self.band_pass_n * max(0, int(decoders)) - 1)
+
     def start_finish(self, slot=None):
         s = self.seqs[slot]
         self.want = slot   # (the engine holds this prompt's conversation now, as the slot engines bind it)
         if self.held == slot:   # its first slice right away, no park / unpark (review L5; as dsv4_app)
             self.turn, self.passes = slot, 0
+            # [dsv4-first-slice] waiting: its turn counts as used, so step_batch moves on to the slot after it and comes
+            # back to it last (its first token is the prefill's: not later; its second waits one slice per waiter)
+            if self.waiting_first and self._waiters(slot):
+                self.passes = self.a.slice_passes
         return s.first, s.reuse or 0, slot
+
+    def _waiters(self, slot):
+        """[dsv4-first-slice] another request in service can decode now (its prompt is done, its token limit not reached)"""
+        return any(i != slot and x.first is not None and x.limit > 0 for i, x in self.seqs.items())
 
     # ------------------------------------------------------------------ decode
     def set_limit(self, slot, tokens):
@@ -981,7 +1185,8 @@ class Dsv4Engine(SteeringMixin):
 
     def _next_turn(self, live):
         """(slot, passes) of step_batch's next pass: the turn moves on after --slice-passes passes"""
-        if self.turn not in live or self.passes >= self.a.slice_passes:
+        sp = self.band_pass_n if self.band_slot is not None else self.a.slice_passes   # [dsv4-pf-band]
+        if self.turn not in live or self.passes >= sp:
             nxt = [x for x in sorted(live) if self.turn is None or x > self.turn]
             return (nxt[0] if nxt else sorted(live)[0]), 0
         return self.turn, self.passes
@@ -999,6 +1204,13 @@ class Dsv4Engine(SteeringMixin):
             return
         if self.want == slot:
             self.want = None
+        if self.band_slot == slot:   # [dsv4-pf-band] released between two bands (a cancel): its band goes
+            self.band_slot = None
+            print(f"[dsv4] prefill band: a prompt of {len(s.ids)} tokens released between two bands: the library finishes "
+                  "its pass when a held part precedes it (a reusable hold), else drops it", flush=True)
+            self.c.prefill_drop()
+            if self.held == slot:
+                self.held = None
         if self.turn == slot:
             self.turn, self.passes = None, 0
         if self.sched:
@@ -1057,7 +1269,8 @@ class Dsv4Engine(SteeringMixin):
              "kvhost": {"pinned_mb": hp, "cache_mb": hc, "reused": hn[0], "new_pinned": hn[1], "new_pageable": hn[2]},
              "prefix": {"made": pm, "used": pu}, "sched": dict(self.counters),
              "refills": {"count": self.counters["reprefills"], "tokens": self.counters["refill_tokens"],
-                         "s": round(self.counters["refill_s"], 3)}}
+                         "s": round(self.counters["refill_s"], 3)},
+             "bands": self._band_stats()}
         vs = self.vision_stats_dict()
         if vs is not None:   # [dsv4-vision] the tower: pictures encoded, encoder cache hits, the encode ahead
             d["vision"] = vs

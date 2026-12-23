@@ -180,7 +180,7 @@ enable_testing()
 foreach(t comm_rule_unit drv_gate_unit xchg_seq_unit sample_rng_unit archive_order_unit pool_order_unit slot_policy_unit kv_disk_unit disk_eager_unit qfn_pp_plan_unit load_drop_unit host_pressure_unit w4_layout_unit
           env_unit graph_oom_unit guard_rule_unit host_budget_unit kv_evict_unit q8_layout_unit disk_tier_plan_unit disk_tier_ram_unit
           ngram_rowcache_unit lk_budget_unit ring_fuzz_unit gemm_tune_key_unit ec_seed_unit steer_shared_unit
-          dsv4_vision_plan_unit dsv4_vision_store_unit dsv4_reuse_unit dsv4_draft_stats_unit dsv4_vision_ref_unit)
+          dsv4_vision_plan_unit dsv4_vision_store_unit dsv4_reuse_unit dsv4_draft_stats_unit dsv4_vision_ref_unit dsv4_pfband_unit)
   if(EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/tests/${t}.cpp)  # the Docker build stage has no tests/
     add_executable(${t} tests/${t}.cpp)
     target_include_directories(${t} PRIVATE src)
@@ -201,14 +201,19 @@ endforeach()
 
 # [dsv4-dspark-iq] CPU units of the DSpark drafter container and its native i-quant path. Not on Windows (DSV4 is not
 # part of that build; dspark_fmt.h reads the drafter with POSIX file calls). dspark_iq_unit and dspark_args_unit include
-# src/dsv4/dsv4.h on the host: they take the CUDA headers' host-only stand-ins of tests/cuda_stub (no kernels, no CUDA call)
+# src/dsv4/dsv4.h on the host: they take the CUDA headers' host-only stand-ins of tests/cuda_stub (no kernels, no CUDA call);
+# dsv4_capi_band_unit compiles src/dsv4/dsv4_capi.cpp itself against a fake engine ([dsv4-pf-band])
 if(NOT WIN32)
-  foreach(t dspark_fmt_unit dspark_iq_unit dspark_args_unit)
+  foreach(t dspark_fmt_unit dspark_iq_unit dspark_args_unit dsv4_capi_band_unit)
     if(EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/tests/${t}.cpp)
       add_executable(${t} tests/${t}.cpp)
       target_include_directories(${t} PRIVATE src)
       if(NOT t STREQUAL dspark_fmt_unit)
         target_include_directories(${t} BEFORE PRIVATE tests/cuda_stub)
+      endif()
+      if(t STREQUAL dsv4_capi_band_unit)  # [dsv4-pf-band] the C API itself (on a fake engine): its std::thread
+        find_package(Threads REQUIRED)
+        target_link_libraries(${t} PRIVATE Threads::Threads)
       endif()
       add_test(NAME ${t} COMMAND ${t})
     endif()

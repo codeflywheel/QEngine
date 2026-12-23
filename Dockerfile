@@ -130,7 +130,7 @@ RUN set -u; n=0; ok=0; failed=""; \
     for t in test_ablate_request test_ablate_server test_agents test_assets test_bg_rearm test_content_markers test_dsv4_qetop test_dsv4_vision \
              test_inkling_ctx test_inkling_pool_full test_inkling_toolcall \
              test_loop_guard test_lsa_map test_parser_chunks test_protect_ids test_qformats test_reasoning_effort \
-             test_sched test_tool_arg_coerce test_tool_order test_toolcall_parse test_turn_key test_dspark_iq; do \
+             test_sched test_tool_arg_coerce test_tool_order test_toolcall_parse test_turn_key test_dspark_iq test_dsv4_turns test_dsv4_bands test_dsv4_clib; do \
       n=$((n+1)); echo "=== $t"; \
       if timeout 600 python3 tests/$t.py > /tmp/$t.log 2>&1; then ok=$((ok+1)); tail -1 /tmp/$t.log; \
       else failed="$failed $t"; tail -40 /tmp/$t.log; fi; \

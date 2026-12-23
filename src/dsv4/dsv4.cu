@@ -49,6 +49,7 @@
 #include "dspark_iqchk.h" // [dsv4-dspark-iq] DSV4_DSPARK_IQCHK (debug)
 #include "dsv4_vision.cuh"         // [dsv4-vision] the vision tower (dsv4_vision.cu)
 #include "dsv4_vision_store.h"   // [dsv4-vision] its container
+#include "dsv4_pfband.h"         // [dsv4-pf-band] banded prefill: the plan and the band header
 #include <cuda_profiler_api.h>
 #include <nvtx3/nvToolsExt.h>
 
@@ -1192,6 +1193,29 @@ public:
     size_t kvfree_b = 0, kv_pinned = 0;     // cached bytes; pinned bytes held (in use + cached)
     long kvh_n[3] = {};                     // host buffers reused, allocated pinned, allocated pageable
     double kv_floor_gib = 12.0;  // an eviction keeps a host copy only while MemAvailable stays above this (C API: its floor)
+    // [dsv4-pf-band] banded prefill (dsv4_pfband.h): a prefill call with a time budget may stop its pass at a layer
+    // boundary of its plan and continue in the next call (prefill_resume); between the two the sequence may be parked
+    // (seq_park: the blob carries the band header, the rows in flight and the call's loop state stay here) while other
+    // sequences decode. One call at a time
+    struct PfBand {
+        bool on = false;            // a call is in flight
+        int rid = 0;                // its sequence parked under this id (0: it is the active sequence)
+        int ms = 0;                 // the call's budget (0: no cut; the plan of its passes)
+        bool stop = false;          // (forward -> prefill_run) the pass just stopped at its next cut
+        std::vector<int> cuts;      // the running pass's plan: the layers it stops before (ascending)
+        dsv4band::Hdr fw;           // the stopped pass (the header a parked blob carries)
+        // the call: prefill_run's loop state
+        std::vector<int> ids;
+        int follow = 0, step = 0, out = -1, C = 0, pend = 0, nband = 0, l0 = 0;
+        size_t s0 = 0;
+        clk::time_point t0, pf_t0;  // this call's start (the band's measured time); the profile's start
+    } pfb;
+    // [dsv4-pf-band] the rows in flight of a stopped pass (pinned when possible): one buffer for the engine's life, grown
+    // when a pass needs more (one per call was pinned inside the first band), released only by
+    // the memory guard while no band is in flight
+    HostKv pfb_rows;
+    long pfb_n[6] = {};   // bands yielded, calls banded, bands lost, calls not banded (held part), cancels finished, -
+
     // decode scratch on host
     std::vector<CpuJob> jobs;
     uint8_t* h_egrows = nullptr;
@@ -6566,7 +6590,9 @@ static void kv_release(Engine* E) {
     }
 }
 
+static void pfb_drop(Engine* E);
 void reset(Engine* E) {
+    if (E->pfb.on && E->pfb.rid == 0) pfb_drop(E);   // [dsv4-pf-band] a band of the active sequence goes with it
     if (E->eg_pre) {   // R20 [dsv4-r20-egahead]: a batch fetched for a step that will not come
         E->egr.wait();
         E->eg_pre = false;
@@ -10810,6 +10836,250 @@ static void layer_kv(Engine* E, int l, int s, int n) {
     q_fp8(st, kv, HD, n, HD, nullptr, 0, kv_pf(W) + (size_t)s * HD, HD);
     if (W.ratio && is_kv_src(l)) compressor(E, c, W, l, s, n);
 }
+// [dsv4-pf-band] banded prefill (dsv4_pfband.h). A prefill call with a budget (prefill(.., band_ms)) plans each pass of
+// more than MAXR rows: bands of about equal modelled time, cut at layer boundaries. At a cut the pass's rows in flight
+// go to host RAM (E->pfb_rows), the call answers kPfMore and the engine holds a sequence whose layers below the cut
+// hold the pass's rows: only prefill_resume continues it (or seq_park parks it, seq_unpark brings it back). Nothing is
+// computed twice and the kernels run on the same rows in the same order, so the result equals the uncut call's as
+// long as the expert tier does not change between the bands (the prefill MoE adds resident experts first: a decode
+// admission between two bands can change that order). Without a budget nothing here runs
+static dsv4band::Layout pfb_layout() {
+    dsv4band::Layout L;
+    L.nl = NL;
+    L.hc = HC;
+    L.d = D;
+    L.itopk = ITOPK;
+    L.cand_bs = CAND_BS;
+    L.cand_src = CAND_SRC;
+    L.ds_t0 = DS_T0;
+    return L;
+}
+static uint32_t pfb_sig() { return dsv4band::layout_sig(pfb_layout(), 5); }
+// the plan's time model: the CPU expert lane's (dsv4band::cost_for_lane: on with its rate model, or off: DSV4_NOCPUPF,
+// DSV4_CPUPF_MAX=0, no GGUF host lane), then DSV4_PFBAND_LAYER_MS / DSV4_PFBAND_ROW_MS (another host's model) over it
+static const int g_pfb_cpu_minn = getenv("DSV4_CPUPF_MINN") ? atoi(getenv("DSV4_CPUPF_MINN")) : 512;   // (= moe_prefill's)
+static double pfb_env_ms(const char* name, double def) {   // nit: a finite value >= 0, else the default (logged)
+    const char* v = getenv(name);
+    double x = def;
+    if (v && !dsv4band::parse_ms(v, &x)) {
+        fprintf(stderr, "[dsv4] %s=%s ignored (a finite number of ms >= 0)\n", name, v);
+        x = def;
+    }
+    return x;
+}
+static dsv4band::Cost pfb_cost(const Engine* E) {
+    // the lane's cost only where moe_prefill runs it (its started lane, the split layout, a call
+    // of >= DSV4_CPUPF_MINN rows: per layer by its row count)
+    const bool lane = pfcpu_on(E) && E->pfcpu.started() && E->o.pdist && E->asplit && E->cards.size() == 3 && !getenv("DSV4_PDCHK");
+    static const double lm = pfb_env_ms("DSV4_PFBAND_LAYER_MS", -1), rm = pfb_env_ms("DSV4_PFBAND_ROW_MS", -1);
+    return dsv4band::with_override(dsv4band::cost_for_lane(lane, E_cpu_bw, g_pfb_cpu_minn), lm, rm);
+}
+static const bool g_pfb_log = getenv("DSV4_PFBAND_LOG") && atoi(getenv("DSV4_PFBAND_LOG")) != 0;   // a line per band
+// a pass that models at this or less is never cut (DSV4_PFBAND_MIN_MS); a call whose held part is longer than
+// DSV4_PFBAND_MAX_HELD positions is not banded (0 = no limit: a continuation that must rebuild its state prefills that
+// part again, dsv4band::may_band); DSV4_PFBAND_CUTS=l1,l2 (tests): these cuts instead of the plan's
+static const double g_pfb_min_ms = pfb_env_ms("DSV4_PFBAND_MIN_MS", dsv4band::kMinPassMs);
+static const int g_pfb_max_held = getenv("DSV4_PFBAND_MAX_HELD") ? std::max(0, atoi(getenv("DSV4_PFBAND_MAX_HELD"))) : dsv4band::kMaxHeld;
+static const char* const g_pfb_cuts = getenv("DSV4_PFBAND_CUTS");
+static bool pfb_cut(const Engine* E, int l) { return E->pfb.ms > 0 && !E->pfb.cuts.empty() && E->pfb.cuts.front() == l; }
+// the band's call is over or lost: its rows buffer back to the host cache, no state left
+static void pfb_drop(Engine* E) {
+    E->pfb = Engine::PfBand();   // (the rows buffer stays: E->pfb_rows)
+}
+// the plan of the pass of n rows at E->pos that prefill_run starts now (none without a budget). The rows buffer for its
+// largest stop (all n rows with their candidate blocks) is taken before the pass starts: no host room = no cut
+static void pfb_plan(Engine* E, int n, bool lo) {
+    Engine::PfBand& B = E->pfb;
+    B.cuts.clear();
+    if (B.ms <= 0 || n <= MAXR) return;
+    const dsv4band::Layout L = pfb_layout();
+    std::vector<int> cuts = g_pfb_cuts ? dsv4band::parse_cuts(g_pfb_cuts, lo, L)
+                                       : dsv4band::plan(n, E_cone && E->cone_ok, lo, B.ms, E_cone_m, L, pfb_cost(E), g_pfb_min_ms);
+    if (cuts.size() > (size_t)dsv4band::kMaxCuts) cuts.resize(dsv4band::kMaxCuts);   // (never: plan caps itself)
+    if (cuts.empty()) return;
+    if (g_pfb_cuts && g_pfb_log) logf_("[dsv4] prefill band: DSV4_PFBAND_CUTS: %zu cuts for the pass of %d rows\n", cuts.size(), n);
+    const int ldc = E->o.maxctx / CAND_BS + 1;
+    const size_t need = dsv4band::rows_bytes(n, dsv4band::cand_width(E->pos, n, NL - 1, ldc, L), L);
+    Engine::HostKv& R = E->pfb_rows;
+    if (!R.p || R.cap < need) {   // grow (the buffer stays for the next calls)
+        const size_t had = R.p ? R.cap : 0;
+        const double av = mem_avail_gib() + had / 1073741824.0;
+        kvh_release(E, R);
+        const auto ta = clk::now();
+        if ((av >= 0 && av - need / 1073741824.0 < E->kv_floor_gib) || !kvh_get(E, R, need)) {
+            logf_("[dsv4] prefill band: no host room for %.0f MB of rows in flight: the pass of %d rows runs in one band\n",
+                  need / 1e6, n);
+            return;
+        }
+        logf_("[dsv4] prefill band: rows buffer %.0f MB (%s, was %.0f MB) in %.0f ms\n", R.cap / 1e6, R.pin ? "pinned" : "pageable",
+              had / 1e6, ms_since(ta));
+    }
+    R.n = need;
+    B.cuts = cuts;
+    B.l0 = 0;
+}
+// the pass stops before layer l (its next cut): card c holds its m = n - a rows (positions s + a ..). They go to the
+// rows buffer; the band header records where the pass is
+// (no other per-row state crosses a layer boundary of a prefill pass: R21's deferred lane rows d_ydef are decode-only,
+// defer_on needs ra_on and n <= MAXR; the CPU expert lane, the predicted prefetch and the Engram wait end inside a layer)
+static void pfb_stop(Engine* E, Card& c, int s, int n, int l, int a, int selk) {
+    Engine::PfBand& B = E->pfb;
+    const dsv4band::Layout L = pfb_layout();
+    B.cuts.erase(B.cuts.begin());
+    dsv4band::Hdr& h = B.fw;
+    h = dsv4band::Hdr();
+    h.sig = pfb_sig();
+    h.maxctx = E->o.maxctx;
+    h.s = s;
+    h.n = n;
+    h.l = l;
+    h.a = a;
+    h.selk = selk;
+    h.lo = E->cone_lo ? 1 : 0;
+    h.vl = E->fwd_vl ? 1 : 0;
+    h.snap_req = E->snap_req;
+    for (int i = 0; i < 4; i++) h.snap_got[i] = E->snap_got[i] ? 1 : 0;
+    const int ldc = E->o.maxctx / CAND_BS + 1, m = n - a;
+    h.candw = dsv4band::cand_width(s, n, l, ldc, L);
+    h.ncut = (int)B.cuts.size();
+    for (int i = 0; i < h.ncut; i++) h.cuts[i] = B.cuts[(size_t)i];
+    h.rows = (long long)dsv4band::rows_bytes(m, h.candw, L);
+    DCHECK((size_t)h.rows <= E->pfb_rows.n, "prefill band: %lld bytes of rows > buffer %zu", h.rows, E->pfb_rows.n);
+    const dsv4band::RowsAt at = dsv4band::rows_at(m, h.candw, L);
+    uint8_t* q = E->pfb_rows.p;
+    DCK(cudaSetDevice(c.dev));
+    DCK(cudaMemcpyAsync(q + at.h, c.h, (size_t)m * HC * D * 4, cudaMemcpyDeviceToHost, c.st));
+    DCK(cudaMemcpyAsync(q + at.pre, c.pre, (size_t)m * HC * 4, cudaMemcpyDeviceToHost, c.st));
+    DCK(cudaMemcpyAsync(q + at.sel, c.sel, (size_t)m * ITOPK * 4, cudaMemcpyDeviceToHost, c.st));
+    if (h.candw > 0)
+        DCK(cudaMemcpy2DAsync(q + at.cand, (size_t)h.candw, c.cand, (size_t)ldc, (size_t)h.candw, (size_t)m, cudaMemcpyDeviceToHost, c.st));
+    DCK(cudaStreamSynchronize(c.st));
+    if (E->eg_nvme) E->egr.wait();   // the pass's Engram batch (a later layer's rows may be in flight): done, before reuse
+    E->mh39_done = false;
+    B.stop = true;
+}
+static void forward_pf(Engine* E, int s, int n, int l0, int a, int selk);
+// the stopped pass continues (prefill_resume): every per-pass setting forward() makes, the Engram rows again when an
+// Engram layer is still to run (another sequence's passes reused the batch), the rows back on layer l's card
+static void forward_resume(Engine* E) {
+    Engine::PfBand& B = E->pfb;
+    const dsv4band::Hdr& h = B.fw;
+    E->cap_cancel.store(true, std::memory_order_release);   // (as forward(): no capture beside an eager pass)
+    cap_wait(E);
+    E->nfwd++;
+    E->fwd_rows = h.n;
+    E->mh39_done = false;
+    E->dyn_early = false;
+    E->xseq++;
+    E->ra_on = false;
+    E->ra_R = h.n;
+    g_rec_s = h.s;
+    bool eg_left = false;   // an Engram layer still to run
+    for (int l = h.l; l < NL; l++) eg_left |= is_engram(l);
+    if (E->eg_nvme && eg_left) eg_prefetch(E, h.s, h.n);
+    B.cuts.assign(h.cuts, h.cuts + h.ncut);
+    B.l0 = h.l;
+    const dsv4band::Layout L = pfb_layout();
+    const int ldc = E->o.maxctx / CAND_BS + 1, m = h.n - h.a;
+    const dsv4band::RowsAt at = dsv4band::rows_at(m, h.candw, L);
+    const uint8_t* q = E->pfb_rows.p;
+    Card& c = E->cards[E->L[h.l].card];
+    DCK(cudaSetDevice(c.dev));
+    DCK(cudaMemcpyAsync(c.h, q + at.h, (size_t)m * HC * D * 4, cudaMemcpyHostToDevice, c.st));
+    DCK(cudaMemcpyAsync(c.pre, q + at.pre, (size_t)m * HC * 4, cudaMemcpyHostToDevice, c.st));
+    DCK(cudaMemcpyAsync(c.sel, q + at.sel, (size_t)m * ITOPK * 4, cudaMemcpyHostToDevice, c.st));
+    if (h.candw > 0)
+        DCK(cudaMemcpy2DAsync(c.cand, (size_t)ldc, q + at.cand, (size_t)h.candw, (size_t)h.candw, (size_t)m, cudaMemcpyHostToDevice, c.st));
+    for (auto& k : E->cards) k.sel_tag = -1;   // (the helpers' copies of sel are another pass's)
+    forward_pf(E, h.s, h.n, h.l, h.a, h.selk);
+}
+// [dsv4-pf-band] the prefill loop of forward(): from layer 0 (l0 = 0, a = 0), or a band's continuation from layer l0
+// with the cone's dropped rows a and the index width selk of the pass so far (its rows were put back on layer l0's
+// card, which therefore takes no hand-off). Without a band plan (E->pfb.cuts empty, always without a budget) the loop
+// is the one forward() ran before; with one it stops before the plan's next cut (pfb_stop)
+static void forward_pf(Engine* E, int s, int n, int l0, int a, int selk) {
+    const bool cone = E_cone && E->cone_ok && n > MAXR;
+    // ([dsv4-pf15-cone] a = rows dropped so far: the card holds positions s + a .. s + n - 1)
+    const bool lo = cone && E->cone_lo;   // [dsv4-ctx2-xcone]
+    const int k0 = l0 > 0 ? E->L[l0].card : 0;
+    for (int k = k0; k < (int)E->cards.size(); k++) {
+        Card& c = E->cards[k];
+        if (lo && c.l0 > CAND_SRC) break;
+        if (k > k0 && pfb_cut(E, c.l0)) {   // [dsv4-pf-band] a cut at this card's first layer: the rows are on the previous card
+            pfb_stop(E, E->cards[k - 1], s, n, c.l0, a, selk);
+            return;
+        }
+        DCK(cudaSetDevice(c.dev));
+        const int m = n - a;
+        if (k > 0 && !(l0 > 0 && k == k0)) {   // hand-off from the previous card ([dsv4-pf-band] a continuation's rows are here)
+            Card& p = E->cards[k - 1];
+            DCK(cudaEventRecord(p.ev, p.st));
+            DCK(cudaStreamWaitEvent(c.st, p.ev, 0));
+            DCK(cudaMemcpyPeerAsync(c.h, c.dev, p.h, p.dev, (size_t)m * HC * D * 4, c.st));
+            DCK(cudaMemcpyPeerAsync(c.pre, c.dev, p.pre, p.dev, (size_t)m * HC * 4, c.st));
+            DCK(cudaMemcpyPeerAsync(c.sel, c.dev, p.sel, p.dev, (size_t)m * ITOPK * 4, c.st));
+            size_t ldc = E->o.maxctx / CAND_BS + 1;
+            DCK(cudaMemcpyPeerAsync(c.cand, c.dev, p.cand, p.dev, (size_t)m * ldc, c.st));
+            // the previous card's stream must not reuse its buffers before the copies finished
+            DCK(cudaEventRecord(c.ev, c.st));
+            DCK(cudaStreamWaitEvent(p.st, c.ev, 0));
+        }
+        for (int l = l0 > 0 && k == k0 ? l0 : c.l0; l < c.l1; l++) {
+            if (lo && l > CAND_SRC) break;
+            if (l > c.l0 && pfb_cut(E, l)) {   // [dsv4-pf-band]
+                pfb_stop(E, c, s, n, l, a, selk);
+                return;
+            }
+            if (n > MAXR) kv_in(E, l, s, n);   // [dsv4-rel2-p1]
+            if (lo && l == CAND_SRC) {   // [dsv4-ctx2-xcone] later chunks read layer 20's window K/V + compressed rows only
+                layer_kv(E, l, s, n);
+                kv_out(E, l, s, n);
+                continue;
+            }
+            if (cone) {
+                // review pf15c M1: shift only by >= 64 rows (a small first drop joins the next layer's 127; extra front
+                // rows are more don't-care rows), so a shift is at most n / 64 blocks
+                const int na = n - cone_rows(l, n);
+                if (na - a >= 64) {
+                    cone_shift(E, c, na - a, n - a);
+                    a = na;
+                }
+                // the window positions this layer reads but does not write (before its first row): zeros (review L1)
+                // review ctx1 L1: after a chunk that skipped layers 21-39 ([dsv4-ctx2-xcone]) the window rows before s
+                // hold stale ring rows too: zeroed as well
+                const bool xprev = E->xcone_prev && l > CAND_SRC;
+                const int wlo = std::max(xprev ? std::max(0, s - (WIN - 1)) : s, s + a - (WIN - 1));
+                if ((a > 0 || xprev) && wlo < s + a) DCK(cudaMemsetAsync(kv_pf(E->L[l]) + (size_t)wlo * HD, 0, (size_t)(s + a - wlo) * HD * 2, c.st));
+                if (!E_conekv_off && l >= CAND_SRC) {   // [dsv4-pf16-conekv] output rows needed: the next layer's cone (>= WIN;
+                    // at layer 39 only the head row: see [dsv4-pf17-cone39] below)
+                    const int m = n - a;
+                    int keep = std::min(m, std::max(WIN, l + 1 < NL ? cone_rows(l + 1, n) : 0));
+                    // [dsv4-pf17-cone39] the last layer: only the head row's output is read; the DSpark capture of its
+                    // input (last WIN held rows) is taken first, then MAXR + 1 rows stay (the prefill kernels, not the
+                    // GEMV paths); the others get their K/V only. DSV4_NOCONE39=1 off (keeps WIN rows)
+                    if (l == NL - 1 && !E_cone39_off && tl_row0 == 0) {
+                        keep = std::min(m, MAXR + 1);
+                        if (E->dspark && m - keep >= 64) {
+                            ds_capture(E, c, l, s + a, m);
+                            E->mh39_done = true;
+                        }
+                    }
+                    const int o = m - keep;
+                    if (o >= 64) {
+                        layer_kv(E, l, s + a, o);
+                        cone_shift(E, c, o, m);
+                        a += o;
+                    }
+                }
+            }
+            layer_fwd(E, l, s + a, n - a, &selk);
+            if (n > MAXR) kv_out(E, l, s, n);   // [dsv4-rel2-p1]
+        }
+    }
+    E->mh39_done = false;
+    E->fwd_rows = n - a;
+    if (a > 0) E->cone_min = std::max(E->cone_min, s + n - 1 - E_cone_m);
+}
 static void forward(Engine* E, int s, int n) {
     E->cap_cancel.store(true, std::memory_order_release);   // R19: a capture of a step that will not come stops early
     cap_wait(E);   // R10: no capture may run beside an eager forward (it swaps the streams)
@@ -11012,78 +11282,7 @@ static void forward(Engine* E, int s, int n) {
         DCK(cudaSetDevice(E->cards.back().dev));
         return;
     }
-    const bool cone = E_cone && E->cone_ok && n > MAXR;
-    int a = 0;   // [dsv4-pf15-cone] rows dropped so far (the card holds positions s + a .. s + n - 1)
-    const bool lo = cone && E->cone_lo;   // [dsv4-ctx2-xcone]
-    for (int k = 0; k < (int)E->cards.size(); k++) {
-        Card& c = E->cards[k];
-        if (lo && c.l0 > CAND_SRC) break;
-        DCK(cudaSetDevice(c.dev));
-        const int m = n - a;
-        if (k > 0) {   // hand-off from the previous card
-            Card& p = E->cards[k - 1];
-            DCK(cudaEventRecord(p.ev, p.st));
-            DCK(cudaStreamWaitEvent(c.st, p.ev, 0));
-            DCK(cudaMemcpyPeerAsync(c.h, c.dev, p.h, p.dev, (size_t)m * HC * D * 4, c.st));
-            DCK(cudaMemcpyPeerAsync(c.pre, c.dev, p.pre, p.dev, (size_t)m * HC * 4, c.st));
-            DCK(cudaMemcpyPeerAsync(c.sel, c.dev, p.sel, p.dev, (size_t)m * ITOPK * 4, c.st));
-            size_t ldc = E->o.maxctx / CAND_BS + 1;
-            DCK(cudaMemcpyPeerAsync(c.cand, c.dev, p.cand, p.dev, (size_t)m * ldc, c.st));
-            // the previous card's stream must not reuse its buffers before the copies finished
-            DCK(cudaEventRecord(c.ev, c.st));
-            DCK(cudaStreamWaitEvent(p.st, c.ev, 0));
-        }
-        for (int l = c.l0; l < c.l1; l++) {
-            if (lo && l > CAND_SRC) break;
-            if (n > MAXR) kv_in(E, l, s, n);   // [dsv4-rel2-p1]
-            if (lo && l == CAND_SRC) {   // [dsv4-ctx2-xcone] later chunks read layer 20's window K/V + compressed rows only
-                layer_kv(E, l, s, n);
-                kv_out(E, l, s, n);
-                continue;
-            }
-            if (cone) {
-                // review pf15c M1: shift only by >= 64 rows (a small first drop joins the next layer's 127; extra front
-                // rows are more don't-care rows), so a shift is at most n / 64 blocks
-                const int na = n - cone_rows(l, n);
-                if (na - a >= 64) {
-                    cone_shift(E, c, na - a, n - a);
-                    a = na;
-                }
-                // the window positions this layer reads but does not write (before its first row): zeros (review L1)
-                // review ctx1 L1: after a chunk that skipped layers 21-39 ([dsv4-ctx2-xcone]) the window rows before s
-                // hold stale ring rows too: zeroed as well
-                const bool xprev = E->xcone_prev && l > CAND_SRC;
-                const int wlo = std::max(xprev ? std::max(0, s - (WIN - 1)) : s, s + a - (WIN - 1));
-                if ((a > 0 || xprev) && wlo < s + a) DCK(cudaMemsetAsync(kv_pf(E->L[l]) + (size_t)wlo * HD, 0, (size_t)(s + a - wlo) * HD * 2, c.st));
-                if (!E_conekv_off && l >= CAND_SRC) {   // [dsv4-pf16-conekv] output rows needed: the next layer's cone (>= WIN;
-                    // at layer 39 only the head row: see [dsv4-pf17-cone39] below)
-                    const int m = n - a;
-                    int keep = std::min(m, std::max(WIN, l + 1 < NL ? cone_rows(l + 1, n) : 0));
-                    // [dsv4-pf17-cone39] the last layer: only the head row's output is read; the DSpark capture of its
-                    // input (last WIN held rows) is taken first, then MAXR + 1 rows stay (the prefill kernels, not the
-                    // GEMV paths); the others get their K/V only. DSV4_NOCONE39=1 off (keeps WIN rows)
-                    if (l == NL - 1 && !E_cone39_off && tl_row0 == 0) {
-                        keep = std::min(m, MAXR + 1);
-                        if (E->dspark && m - keep >= 64) {
-                            ds_capture(E, c, l, s + a, m);
-                            E->mh39_done = true;
-                        }
-                    }
-                    const int o = m - keep;
-                    if (o >= 64) {
-                        layer_kv(E, l, s + a, o);
-                        cone_shift(E, c, o, m);
-                        a += o;
-                    }
-                }
-            }
-            layer_fwd(E, l, s + a, n - a, &selk);
-            if (n > MAXR) kv_out(E, l, s, n);   // [dsv4-rel2-p1]
-        }
-    }
-    E->mh39_done = false;
-    E->fwd_rows = n - a;
-    if (a > 0) E->cone_min = std::max(E->cone_min, s + n - 1 - E_cone_m);
+    forward_pf(E, s, n, 0, 0, selk);   // [dsv4-pf-band] (the prefill loop, from layer 0)
 }
 
 // ---------------------------------------------------------------- R10 whole-step decode graph
@@ -11890,8 +12089,18 @@ static void xcone_flush(Engine* E, const char* why) {
     E->ds_lam = d_lam;
     if (sr >= 0) snap_mark(E, sr);
 }
-int prefill(Engine* E, const std::vector<int>& ids, std::vector<float>* nll, std::vector<int>* am_all, int follow) {
+static int prefill_run(Engine* E, const std::vector<int>& ids, std::vector<float>* nll, std::vector<int>* am_all, int follow,
+                       int step, size_t s_from, int out, clk::time_point pf_t0, bool resume);
+static int pfb_yield(Engine* E, const std::vector<int>& ids, int follow, int step, size_t s0, int out, clk::time_point pf_t0);
+int prefill(Engine* E, const std::vector<int>& ids, std::vector<float>* nll, std::vector<int>* am_all, int follow, int band_ms) {
     follow = std::max(0, follow);
+    // [dsv4-pf-band] a prefill of another call while a band's sequence is the active one (never expected: the C API parks
+    // it first): that sequence is half a pass, it goes
+    if (E->pfb.on && E->pfb.rid == 0) {
+        logf_("WARNING prefill band: a prefill while a band's sequence is active: that sequence is dropped\n");
+        pfb_drop(E);
+        reset(E);
+    }
     // [dsv4-xcall] a pending held state continues only through a coned prefill of >= xcone_need() rows (this call + the
     // rows later calls still feed); else it is completed first
     if (E->pos < E->xpend_until && (nll || !E->o.dump.empty() || E->pos + ids.size() + (size_t)follow < (size_t)E->xpend_until))
@@ -11931,8 +12140,6 @@ int prefill(Engine* E, const std::vector<int>& ids, std::vector<float>* nll, std
     return step;
     };
     int step = pick_step();
-    bool aborted = false;   // [srv-disconnect]
-    size_t ab_at = 0;
     // [dsv4-xcall] rows of MAXR (no cone; review M1: also a call of <= MAXR rows): the pending state completed first
     if (E->pos < E->xpend_until && (step <= MAXR || (int)ids.size() <= MAXR)) {
         xcone_flush(E, step <= MAXR && (int)ids.size() > MAXR ? "no chunk buffers" : "rows of MAXR");
@@ -11945,18 +12152,56 @@ int prefill(Engine* E, const std::vector<int>& ids, std::vector<float>* nll, std
         }
         if (step <= MAXR && (int)ids.size() > MAXR) step = pick_step();
     }
-    for (size_t s0 = 0, fed = 0; s0 < ids.size(); s0 += fed) {
+    // [dsv4-pf-band] this call's budget: none with teacher-forced rows, a dump, without the window rings (the blob of a
+    // parked band keeps whole rings) or while another call's band is parked (one at a time)
+    E->pfb.ms = band_ms > 0 && !nll && E->o.dump.empty() && !g_visdump && g_kring && !E->pfb.on ? band_ms : 0;
+    if (E->pfb.ms > 0 && !dsv4band::may_band(E->pos, g_pfb_max_held)) {
+        if (g_pfb_log) logf_("[dsv4] prefill band: not banded: %d held positions > DSV4_PFBAND_MAX_HELD %d\n", E->pos, g_pfb_max_held);
+        E->pfb.ms = 0;
+        E->pfb_n[3]++;
+    }
+    if (E->pfb.ms > 0) {
+        E->pfb.t0 = clk::now();
+        E->pfb.C = (int)std::min<size_t>(ids.size(), (size_t)E->o.chunk);   // (the borrow pick_step made)
+        E->pfb.pend = E->pos + (int)ids.size();
+        E->pfb.nband = 0;
+    }
+    return prefill_run(E, ids, nll, am_all, follow, step, 0, out, pf_t0, false);
+}
+
+// [dsv4-pf-band] prefill()'s chunk loop from s_from (0: the call's start), and the call's end. resume: the pass of the
+// chunk at s_from stopped at a band cut and goes on first (prefill_resume). Returns the first token, -1 (a pending
+// part: [dsv4-xcall]) or kPfMore (a pass stopped at a cut: prefill_resume continues the call)
+static int prefill_run(Engine* E, const std::vector<int>& ids, std::vector<float>* nll, std::vector<int>* am_all, int follow,
+                       int step, size_t s_from, int out, clk::time_point pf_t0, bool resume) {
+    bool aborted = false;   // [srv-disconnect]
+    size_t ab_at = 0;
+    for (size_t s0 = s_from, fed = 0; s0 < ids.size(); s0 += fed) {
+        int n = 0;
+        bool vl_pass = false, lo = false;
+        clk::time_point tf;
+        if (resume) {   // [dsv4-pf-band] the stopped pass of this chunk goes on (its tokens are in E->toks, E->pos is its start)
+            resume = false;
+            n = E->pfb.fw.n;
+            fed = (size_t)n;
+            vl_pass = E->pfb.fw.vl != 0;
+            lo = E->pfb.fw.lo != 0;
+            tf = clk::now();
+            E->cone_ok = true;   // (a banded call has no teacher-forced rows, no dump)
+            E->cone_lo = lo;
+            E->fwd_vl = vl_pass;
+            forward_resume(E);
+        } else {
         // [srv-disconnect] the client left: stop before this chunk (the latency is one chunk, not the whole prompt)
         if (E->pf_abort && __atomic_load_n(E->pf_abort, __ATOMIC_ACQUIRE)) {
             aborted = true;
             ab_at = s0;
             break;
         }
-        int n = (int)std::min<size_t>(step, ids.size() - s0);
+        n = (int)std::min<size_t>(step, ids.size() - s0);
         // [dsv4-vision] a pass of <= MAXR rows runs on the decode path, whose router takes one bias for the whole pass:
         // in a sequence with pictures such a pass is cut where a span starts or ends (all image rows or all text rows;
         // E->fwd_vl tells the pass's routers which). A text sequence, and a chunk: n as before (dsv4vis::prefill_pass)
-        bool vl_pass = false;
         n = dsv4vis::prefill_pass(E->images, E->pos, n, MAXR, &vl_pass);
         fed = (size_t)n;
         // review r19 M2: a final chunk of <= MAXR rows runs on the decode path: give the borrowed slots back first (their
@@ -11965,7 +12210,7 @@ int prefill(Engine* E, const std::vector<int>& ids, std::vector<float>* nll, std
         DCHECK(E->pos + n <= E->o.maxctx, "context %d > maxctx %d", E->pos + n, E->o.maxctx);
         for (int i = 0; i < n; i++) DCHECK(ids[s0 + i] >= 0 && ids[s0 + i] < V, "token id %d", ids[s0 + i]);
         E->toks.insert(E->toks.end(), ids.begin() + s0, ids.begin() + s0 + n);
-        auto tf = clk::now();
+        tf = clk::now();
         if (pf_on()) g_pf.nchunk++;
         // [dsv4-pf15-cone] teacher-forced rows / layer dumps need every row (review L3); [dsv4-vision] so does the
         // opt-in routing dump (the cone drops the rows of a picture early in the prompt at the upper layers)
@@ -11973,13 +12218,18 @@ int prefill(Engine* E, const std::vector<int>& ids, std::vector<float>* nll, std
         // [dsv4-ctx2-xcone] a chunk followed (in this call) by at least XCONE_NEED more rows: layers 21-39 read none of
         // its rows (the last chunk's cone at layer 21 starts past them with a zeroed window), so it stops after layer
         // 20's K/V; no head row, no drafter window (the last chunk writes both)
-        const bool lo = E->cone_ok && E_cone && !E_xcone_off && n > MAXR && ids.size() + (size_t)follow - (s0 + n) >= (size_t)xcone_need();
+        lo = E->cone_ok && E_cone && !E_xcone_off && n > MAXR && ids.size() + (size_t)follow - (s0 + n) >= (size_t)xcone_need();
         E->cone_lo = lo;
         E->fwd_vl = vl_pass;   // [dsv4-vision]
+        pfb_plan(E, n, lo);   // [dsv4-pf-band] (no cut without a budget)
         forward(E, E->pos, n);
+        }
         E->fwd_vl = false;
         E->cone_ok = false;
         E->cone_lo = false;
+        // [dsv4-pf-band] the pass stopped at a cut: the call answers kPfMore (xcone_prev stays the last chunk's: the
+        // rest of this pass reads it)
+        if (E->pfb.stop) return pfb_yield(E, ids, follow, step, s0, out, pf_t0);
         E->xcone_prev = lo;
         if (lo) {
             if (pf_on()) g_pf.fwd += ms_since(tf);
@@ -12032,6 +12282,12 @@ int prefill(Engine* E, const std::vector<int>& ids, std::vector<float>* nll, std
             g_instr_ms += ms_since(th);
         }
     }
+    const size_t nids = ids.size();   // (ids may be the band's own copy, dropped next)
+    // [dsv4-pf-band] the banded call is complete (its rows buffer goes back also when it never stopped); a band parked
+    // by another call stays
+    if (E->pfb.on && E->pfb.rid == 0) pfb_drop(E);
+    E->pfb.ms = 0;
+    E->pfb.cuts.clear();
     {
     const auto tb = clk::now();
     if (E->cards[0].big && (E->borrow || E->gborrow)) borrow_ws(E, false);
@@ -12045,7 +12301,7 @@ int prefill(Engine* E, const std::vector<int>& ids, std::vector<float>* nll, std
     }
     }
     if (aborted) {   // [srv-disconnect] (the chunk workspace is back above; the caller resets the partial sequence)
-        logf_("prefill cancelled after %zu of %zu rows (the client left)\n", ab_at, ids.size());
+        logf_("prefill cancelled after %zu of %zu rows (the client left)\n", ab_at, nids);
         throw PrefillAborted("prefill cancelled");
     }
     if (E->snap_req >= 0) snap_finish(E);   // [dsv4-srv-pesnap]
@@ -12058,6 +12314,119 @@ int prefill(Engine* E, const std::vector<int>& ids, std::vector<float>* nll, std
     }
     return out;
 }
+
+// [dsv4-pf-band] the pass stopped at a cut (pfb_stop): the call's loop state is kept for prefill_resume, the prefill
+// buffers go back (other sequences decode next, as after a call's end) and the call answers kPfMore
+static int pfb_yield(Engine* E, const std::vector<int>& ids, int follow, int step, size_t s0, int out, clk::time_point pf_t0) {
+    Engine::PfBand& B = E->pfb;
+    B.stop = false;
+    B.on = true;
+    if (&ids != &B.ids) B.ids = ids;
+    B.follow = follow;
+    B.step = step;
+    B.s0 = s0;
+    B.out = out;
+    B.pf_t0 = pf_t0;
+    B.nband++;
+    E->pfb_n[0]++;
+    if (B.nband == 1) E->pfb_n[1]++;
+    const double band = ms_since(B.t0);
+    const auto tb = clk::now();
+    if (E->cards[0].big && (E->borrow || E->gborrow)) borrow_ws(E, false);
+    if (g_pfb_log)
+        logf_("[dsv4] prefill band %d: pass of %d rows at %d, layers %d-%d in %.0f ms (model %.0f ms, budget %d ms); "
+              "borrow back %.1f ms (the call)\n", B.nband, B.fw.n, B.fw.s, B.l0, B.fw.l - 1, band,
+              dsv4band::band_ms(B.l0, B.fw.l, B.fw.n, E_cone, E_cone_m, pfb_layout(), pfb_cost(E)), B.ms, ms_since(tb));
+    B.ms = 0;   // (a budget lives for one call)
+    if (pf_on()) pf_end(E, ms_since(pf_t0));
+    return kPfMore;
+}
+int prefill_resume(Engine* E, int band_ms) {
+    Engine::PfBand& B = E->pfb;
+    if (!B.on || B.rid != 0) return -1;
+    // [srv-disconnect] the client left between two bands. A pass after a held part (s > 0: the
+    // conversation the prompt extends, earlier chunks of the call) finishes without cuts and the call then answers -5
+    // with that hold, as start_safe keeps it for a cancel at a chunk start (the layers below the cut hold rows past the
+    // held part: there is no hold to fall back to otherwise). A pass from position 0 holds nothing worth its rest: no hold
+    const bool cancel = E->pf_abort && __atomic_load_n(E->pf_abort, __ATOMIC_ACQUIRE);
+    if (cancel && B.fw.s == 0) {
+        logf_("prefill cancelled between two bands (a pass of %d rows at 0; the client left): no hold\n", B.fw.n);
+        pfb_drop(E);
+        reset(E);
+        throw PrefillAborted("prefill cancelled");
+    }
+    if (cancel) {
+        logf_("prefill cancelled between two bands (a pass of %d rows at %d; the client left): the pass finishes, the %d "
+              "held positions stay\n", B.fw.n, B.fw.s, B.fw.s);
+        E->pfb_n[4]++;
+    }
+    g_instr_ms = 0;
+    E->sv_pass = -1;
+    E->dump_step = -1;
+    E->cap_cancel.store(true, std::memory_order_release);
+    cap_wait(E);
+    try {   // the pages the call's later rows need (a park gave back the unused ones)
+        kv_reserve(E, B.pend);
+    } catch (const CtxNoRoom&) {
+        pfb_drop(E);
+        reset(E);
+        throw;
+    }
+    B.t0 = clk::now();
+    B.ms = cancel ? 0 : std::max(0, band_ms);
+    // the prefill buffers again: borrowed for the call's rows, as its start did
+    bool bor = false;
+    const auto tb = clk::now();
+    if ((E->borrow || E->gborrow) && !E->cards[0].big) bor = borrow_ws(E, true, B.C);
+    if (g_pfb_log) logf_("[dsv4] prefill band: continued at layer %d (borrow %.1f ms)\n", B.fw.l, ms_since(tb));
+    bool allbig = true;
+    for (auto& c : E->cards) allbig &= c.big;
+    const int fit = !allbig ? MAXR : E->cards[0].big && E->borrow_rows ? E->borrow_rows : E->o.chunk;
+    if (dsv4band::resume_mode(allbig, B.fw.n, fit) == dsv4band::Resume::kLost) {
+        // no buffers for the rows in flight (the borrow refused: an expert of the tail cannot be
+        // evicted now): the band is lost; the caller starts the prompt again (a rebuild in rows of MAXR took minutes)
+        logf_("WARNING [dsv4] prefill band: no prefill buffers for its rows in flight (lost %ld): the call's sequence is "
+              "dropped (-8)\n", ++E->pfb_n[2]);
+        if (bor) borrow_ws(E, false);
+        pfb_drop(E);
+        reset(E);
+        return kPfLost;
+    }
+    if (g_pprof > 0 && E->o.dump.empty()) pf_begin(E, (int)(B.ids.size() - B.s0));
+    B.pf_t0 = clk::now();
+    const int t = prefill_run(E, B.ids, nullptr, nullptr, B.follow, B.step, B.s0, B.out, B.pf_t0, true);
+    if (cancel) throw PrefillAborted("prefill cancelled");   // (the hold: the whole call's tokens, complete)
+    return t;
+}
+void prefill_band_counts(Engine* E, long out[5]) {
+    for (int i = 0; i < 5; i++) out[i] = E->pfb_n[i];
+}
+int prefill_band_pos(Engine* E) { return E->pfb.on ? E->pfb.fw.s : -1; }
+void prefill_band_reserve(Engine* E, size_t bytes) {
+    Engine::HostKv& R = E->pfb_rows;
+    if (bytes == 0 || (R.p && R.cap >= bytes) || E->pfb.on) return;
+    const auto ta = clk::now();
+    kvh_release(E, R);
+    if (!kvh_get(E, R, bytes)) {
+        logf_("[dsv4] prefill band: no host memory for a %.0f MB rows buffer now (the first band takes one)\n", bytes / 1e6);
+        return;
+    }
+    R.n = 0;
+    logf_("[dsv4] prefill band: rows buffer %.0f MB reserved (%s) in %.0f ms\n", R.cap / 1e6, R.pin ? "pinned" : "pageable",
+          ms_since(ta));
+}
+void prefill_drop(Engine* E) {
+    if (!E->pfb.on) return;
+    if (E->pfb.rid == 0) {   // the active sequence is half a pass: it goes with the band
+        pfb_drop(E);
+        reset(E);
+        return;
+    }
+    const int rid = E->pfb.rid;
+    pfb_drop(E);
+    seq_res_free(E, rid);   // (its parked K/V)
+}
+int prefill_band(Engine* E) { return !E->pfb.on ? 0 : E->pfb.rid == 0 ? 1 : 2; }
 
 // ---------------------------------------------------------------- DSpark: draft head, verify, rollback
 
@@ -12551,6 +12920,8 @@ int trim(Engine* E, int L) {
 namespace {
 struct SeqHdr {
     uint32_t magic = 0x31515344u, ver = 4;   // 2: [dsv4-rel2-p1] kring; 3: [dsv4-rel4-p2] park; 4: [dsv4-xcall] xpend
+    // ([dsv4-pf-band] ver 5: a parked sequence with a prefill band in flight; a dsv4band::Hdr follows this header. The
+    // other blobs stay ver 4, byte for byte as before)
     int pos = 0, lo = 0, slo = 0, shi = 0, cone_min = 0, snap_pos = -1, snap_cone = 0, mh_pos0 = 0, mh_n = 0, ntok = 0, maxctx = 0, dspark = 0;
     int tc[4] = {}, tail_n[4] = {};
     int ds_plain = 0, ds_probe = 0, ds_cnt = 0, lk_hold = 0;
@@ -12637,7 +13008,12 @@ static size_t seq_save_i(Engine* E, std::vector<uint8_t>& out, bool park);
 size_t seq_save(Engine* E, std::vector<uint8_t>& out) { return seq_save_i(E, out, false); }
 static size_t seq_save_i(Engine* E, std::vector<uint8_t>& out, bool park) {
     out.clear();
-    if (E->pos <= 0 || E->snap_req >= 0 || (int)E->toks.size() != E->pos) return 0;
+    // [dsv4-pf-band] a sequence with a band in flight: only parked (never copied: an archive copy or a prefix entry of a
+    // half pass is no state anyone may continue). Its pass's tokens are in toks already (pos is the pass's start, 0 for
+    // a fresh prompt), its prompt-end snapshot may be requested (the band header carries the request)
+    const bool band = E->pfb.on && E->pfb.rid == 0;
+    if (band && (!park || E->pos < 0 || (int)E->toks.size() != E->pos + E->pfb.fw.n)) return 0;
+    if (!band && (E->pos <= 0 || E->snap_req >= 0 || (int)E->toks.size() != E->pos)) return 0;
     seq_quiesce(E);
     seq_stats_flush(E);
     seq_sync_all(E);
@@ -12666,14 +13042,20 @@ static size_t seq_save_i(Engine* E, std::vector<uint8_t>& out, bool park) {
     h.ds_lam = E->ds_lam;
     h.xpend = E->xcone_prev;   // [dsv4-xcall]
     h.xpend_until = E->xpend_until;
+    if (band) h.ver = 5;   // [dsv4-pf-band]
     std::vector<SeqPiece> v;
     seq_pieces(E, h, v);
-    size_t b = sizeof(SeqHdr) + (size_t)h.ntok * 4;
+    const size_t bh = band ? sizeof(dsv4band::Hdr) : 0;
+    size_t b = sizeof(SeqHdr) + bh + (size_t)h.ntok * 4;
     for (auto& p : v) b += p.bytes;
     out.resize(b);
     uint8_t* o = out.data();
     memcpy(o, &h, sizeof h);
     o += sizeof h;
+    if (band) {
+        memcpy(o, &E->pfb.fw, bh);
+        o += bh;
+    }
     memcpy(o, E->toks.data(), (size_t)h.ntok * 4);
     o += (size_t)h.ntok * 4;
     for (auto& p : v) {
@@ -12791,6 +13173,7 @@ int seq_load(Engine* E, const std::vector<uint8_t>& in) { return seq_load_i(E, i
 int seq_park(Engine* E, std::vector<uint8_t>& out) {
     if (seq_save_i(E, out, true) == 0) return 0;
     const int rid = ++E->kv_rid;
+    if (E->pfb.on && E->pfb.rid == 0) E->pfb.rid = rid;   // [dsv4-pf-band] the band (its rows, its call) waits with it
     Engine::KvRes& r = E->kvres[rid];
     for (int si = 0; si < 4; si++) {   // the active run (its used pages) changes owner; the rest is free again
         r.base[si] = E->ab[si];
@@ -12810,6 +13193,7 @@ int seq_unpark(Engine* E, const std::vector<uint8_t>& in, int id) {
     return r;
 }
 void seq_res_free(Engine* E, int id) {
+    if (E->pfb.on && E->pfb.rid == id && id > 0) pfb_drop(E);   // [dsv4-pf-band] a parked band goes with its K/V
     auto it = E->kvres.find(id);
     if (it == E->kvres.end()) return;
     for (int si = 0; si < 4; si++)
@@ -12857,15 +13241,26 @@ static int seq_load_i(Engine* E, const std::vector<uint8_t>& in, int rid) {
     SeqHdr h;
     if (in.size() < sizeof h) return -1;
     memcpy(&h, in.data(), sizeof h);
-    if (h.magic != SeqHdr().magic || h.ver != SeqHdr().ver || h.maxctx != E->o.maxctx || h.dspark != (int)E->dspark || h.kring != (int)g_kring ||
-        h.pos <= 0 || h.pos > E->o.maxctx || h.ntok != h.pos || h.lo < 0 || h.lo > h.pos || h.slo < 0 || h.shi > h.lo ||
+    // [dsv4-pf-band] ver 5: the parked sequence of the band in flight (only its own id, only this build's, only with the
+    // rows buffer the band kept); its tokens run past pos by the pass's rows
+    const bool band = h.ver == 5 && h.magic == SeqHdr().magic;
+    dsv4band::Hdr bh;
+    if (band) {
+        if (rid <= 0 || !E->pfb.on || E->pfb.rid != rid || in.size() < sizeof h + sizeof bh || !g_kring) return -1;
+        memcpy(&bh, in.data() + sizeof h, sizeof bh);
+        if (!dsv4band::valid(bh, pfb_sig(), E->o.maxctx, h.pos, h.ntok, E->o.chunk, pfb_layout()) ||
+            (size_t)bh.rows > E->pfb_rows.n || memcmp(&bh, &E->pfb.fw, sizeof bh) != 0)   // (nit: the engine's own record)
+            return -1;
+    }
+    if (h.magic != SeqHdr().magic || (h.ver != SeqHdr().ver && !band) || h.maxctx != E->o.maxctx || h.dspark != (int)E->dspark || h.kring != (int)g_kring ||
+        (band ? h.pos < 0 : h.pos <= 0) || h.pos > E->o.maxctx || (!band && h.ntok != h.pos) || h.lo < 0 || h.lo > h.pos || h.slo < 0 || h.shi > h.lo ||
         h.mh_n < 0 || h.mh_n > WIN || h.snap_pos > h.pos)
         return -1;
     for (int si = 0; si < 4; si++)   // review rel1 L: the header's row counts within this engine's buffers
         if (h.tc[si] < 0 || h.tc[si] > (si == 3 ? E->o.maxctx : E->o.maxctx / 2 + 1)) return -1;
     std::vector<SeqPiece> v;
     seq_pieces(E, h, v);
-    size_t b = sizeof h + (size_t)h.ntok * 4;
+    size_t b = sizeof h + (band ? sizeof bh : 0) + (size_t)h.ntok * 4;
     for (auto& p : v) b += p.bytes;
     if (b != in.size() || h.parked != (rid > 0)) return -1;
     if (rid > 0) {   // [dsv4-rel4-p2] the parked rows: the same counts as the blob's
@@ -12890,7 +13285,7 @@ static int seq_load_i(Engine* E, const std::vector<uint8_t>& in, int rid) {
     v.clear();
     seq_pieces(E, h, v);
     seq_sync_all(E);
-    const uint8_t* s = in.data() + sizeof h;
+    const uint8_t* s = in.data() + sizeof h + (band ? sizeof bh : 0);
     E->toks.assign((const int*)s, (const int*)s + h.ntok);
     s += (size_t)h.ntok * 4;
     const int srcs[4] = {2, 8, 14, 20};
@@ -12931,6 +13326,12 @@ static int seq_load_i(Engine* E, const std::vector<uint8_t>& in, int rid) {
     E->ds_lam = h.ds_lam;
     E->xcone_prev = h.xpend != 0;   // [dsv4-xcall]
     E->xpend_until = h.xpend_until;
+    if (band) {   // [dsv4-pf-band] the band's sequence is the active one again: prefill_resume continues its pass
+        E->pfb.fw = bh;
+        E->pfb.rid = 0;
+        E->snap_req = bh.snap_req;
+        for (int i = 0; i < 4; i++) E->snap_got[i] = bh.snap_got[i];
+    }
     seq_moved(E);
     return E->pos;
 }
@@ -12953,6 +13354,11 @@ static void mem_guard(Engine* E, bool force) {
         return n;
     };
     if (E->guard_empty && own_homes() > HFLOOR) E->guard_empty = false;
+    if (av >= 0 && av < lo && E->pfb_rows.p && !E->pfb.on) {   // [dsv4-pf-band] the idle rows buffer goes first
+        logf_("memory guard: MemAvailable %.2f GiB: banded prefill's rows buffer released (%.2f GiB)\n", av, E->pfb_rows.cap / 1073741824.0);
+        kvh_release(E, E->pfb_rows);
+        av = mem_avail_gib();
+    }
     if (av >= 0 && av < lo && E->kvfree_b) {   // review rel5 M1: the K/V host cache goes before any expert copy
         logf_("memory guard: MemAvailable %.2f GiB: K/V host cache released (%.2f GiB)\n", av, E->kvfree_b / 1073741824.0);
         kvh_trim(E, 0);

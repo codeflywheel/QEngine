@@ -270,8 +270,31 @@ Engine* create(const Options& o);
 // follow [dsv4-xcall]: prompt tokens later prefill calls still feed (a chunked prompt's part): the call's tail may skip
 // layers 21-39 (the cone across chunks); its return value is then -1 and the held state is 'pending' until a prefill of
 // >= ~2.6K rows past the last skipped chunk (any other use first re-prefills the held tokens). 0 = this call ends the prompt
+// band_ms [dsv4-pf-band] > 0: the call's passes may stop at a layer boundary of their band plan (bands of about band_ms
+// of modelled time, dsv4_pfband.h); a stopped call returns kPfMore and only prefill_resume continues it (the sequence
+// may be parked in between: seq_park / seq_unpark). 0 = no cut (the call as before)
+constexpr int kPfMore = -7;
+constexpr int kPfLost = -8;   // [dsv4-pf-band] prefill_resume: the band is lost (no buffers for its rows): no sequence held
 int prefill(Engine* E, const std::vector<int>& ids, std::vector<float>* nll = nullptr, std::vector<int>* argmax = nullptr,
-            int follow = 0);
+            int follow = 0, int band_ms = 0);
+// [dsv4-pf-band] the band in flight (its sequence active) goes on: band_ms > 0 = the rest of its plan and the plans of
+// the call's later chunks, 0 = the rest without cuts. Returns what its prefill call returns (or kPfMore again, kPfLost
+// when its rows have no buffers now: no sequence held, -1 when no band is active). Throws PrefillAborted on the abort
+// flag (a pass at 0: no hold, the engine reset; after a held part: the pass finished first, the call's tokens held) or
+// CtxNoRoom (no hold)
+int prefill_resume(Engine* E, int band_ms);
+// [dsv4-pf-band] the band in flight goes (active: the engine is reset; parked: its parked id is freed)
+void prefill_drop(Engine* E);
+// [dsv4-pf-band] 0 = no band in flight, 1 = its sequence is the active one, 2 = it is parked
+int prefill_band(Engine* E);
+// [dsv4-pf-band] counters since create: bands yielded, calls banded, bands lost, calls not banded for their held part,
+// cancels between bands that finished the pass to keep a hold
+void prefill_band_counts(Engine* E, long out[5]);
+// [dsv4-pf-band] the stopped pass's first position (the positions held before it), -1 = no band in flight
+int prefill_band_pos(Engine* E);
+// [dsv4-pf-band] the rows buffer of a stopped pass, grown to at least `bytes` now (at start: the first band then does not
+// pin it inside its gap); a buffer of that size or more stays
+void prefill_band_reserve(Engine* E, size_t bytes);
 // one decode step with token t (appended), returns the greedy next token
 int decode(Engine* E, int t, StepTimes* tm = nullptr);
 // review r14 M3: decode(E, t) (the default step-graph path when the graph is on) + the step's logits [V] -> out
