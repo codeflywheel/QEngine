@@ -125,9 +125,9 @@ RUN --mount=type=cache,id=qe-ccache,target=/root/.ccache \
     && ctest --test-dir build -E '^(vmm_range_unit|d8_unit)$' --output-on-failure
 COPY server ./server
 COPY tools/qformats ./tools/qformats
-COPY tools/qengine_convert.py tools/import_checkpoint.py ./tools/
+COPY tools/qengine_convert.py tools/import_checkpoint.py tools/dsv4_route_check.py ./tools/
 RUN set -u; n=0; ok=0; failed=""; \
-    for t in test_ablate_request test_ablate_server test_agents test_assets test_bg_rearm test_content_markers test_dsv4_qetop \
+    for t in test_ablate_request test_ablate_server test_agents test_assets test_bg_rearm test_content_markers test_dsv4_qetop test_dsv4_vision \
              test_inkling_ctx test_inkling_pool_full test_inkling_toolcall \
              test_loop_guard test_lsa_map test_parser_chunks test_protect_ids test_qformats test_reasoning_effort \
              test_sched test_tool_arg_coerce test_tool_order test_toolcall_parse test_turn_key test_dspark_iq; do \

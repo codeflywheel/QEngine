@@ -403,6 +403,9 @@ static void gm_prepare(Engine* E) {
         }
         put_bf16(f + "gate.weight", b + "ffn_gate_inp.weight");
         put(f + "gate.bias", b + "exp_probs_b.bias");
+        // [dsv4-vision] the image rows' routing bias (the checkpoint's gate.bias_vl). Read with image input on only; a
+        // model without it: the engine says so and routes image rows with the text bias
+        if (o.vision && M.find(b + "exp_probs_b_vl.bias")) put(f + "gate.bias_vl", b + "exp_probs_b_vl.bias");
         put(f + "shared_experts.w1.weight", b + "ffn_gate_shexp.weight");
         put(f + "shared_experts.w3.weight", b + "ffn_up_shexp.weight");
         put(f + "shared_experts.w2.weight", b + "ffn_down_shexp.weight");

@@ -707,6 +707,10 @@ Server flags (the [common settings](#common-settings) apply too; the main ones a
 | `--route-margin <v>` | off | opt-in approximation ([model page](models/deepseek-v4.1-flash.md#settings)); `0.05` is the tested value; `<= 0` = off; above 1 is refused; also `DSV4_ROUTE_MARGIN` (the flag wins) |
 | `--drop-w <w>` | `0` (exact routing) | experimental, lossy: leaves out the 5th / 6th expert choice when its weight is below `w`; measured worse quality at equal speed; also `DSV4_DROP_W` |
 | `--no-dspark` | off | off-switch: plain decode without the DSpark drafter |
+| `--vision 1` | `0` | image input ([model page](models/deepseek-v4.1-flash.md#image-input)): the engine runs the model's vision tower; `data:` URLs / base64 only |
+| `--vision-dir <dir>` | `<model dir>/../vision` | the vision tower's container (`vision.bin` + `vision.json`) |
+| `--vision-resident 0` | `1` | `0`: the tower's weights in pinned host RAM, streamed for every image, instead of resident on a GPU |
+| `--max-image-mib N` | `64` | an encoded image larger than this is refused (HTTP 400) |
 | `--cache-dir` | `$XDG_CACHE_HOME/qengine/dsv4` or `~/.cache/qengine/dsv4` | derived files of the first start, in a folder per model; a drafter's converted experts are a file per drafter in it (`draft_cb3-<key>.bin`). The `draft_cb3.bin` an earlier version made for `dspark.*` is taken over once, at the first start: by a hard link first (nothing is converted again, no second copy is written, the old name stays for the earlier version), by a rename where the file system has no hard links |
 | `--engine-lib` / `QE_DSV4_LIB` | `build_dsv4/libqdsv4.so` | the engine library |
 | `--stats-file` | `~/.cache/qengine/stats-dsv4.json` | persistent counters for the dashboard |
@@ -725,6 +729,8 @@ Engine flags through `--engine-args` (an unknown one stops the start with the re
 | `--host-budget-gib X` | `0` (= MemTotal - 26 GiB) | pinned host RAM for expert copies |
 | `--chunk N` | `10240` | prefill tokens per layer pass |
 | `--dspark-tau X` | `0.5` | drafts are verified while the product of their confidences stays at or above this |
+| `--vision-card N` | `-1` (the card with the most free memory at start) | with `--vision 1`: the GPU of the vision tower |
+| `--vision-cache-mib N` | `256` | with `--vision 1`: encoded images kept by content (an image sent again is not encoded again); `0` = none: an image is then encoded again whenever its request takes its turn and no conversation holds its rows yet |
 | `--dspark-n N` | `5` | drafts verified per pass at most, `1` to `5` (another value stops the start); fewer when `--dspark-tau` cuts the block |
 
 Environment variables:

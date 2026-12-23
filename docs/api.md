@@ -210,6 +210,11 @@ VRAM there, weights streamed from host RAM; 27B: ~1.3 GB). Image tokens take par
 content. A 1600×900 screenshot is encoded in about 0.14 s on Flash-Next. Unreadable images and video / audio parts get
 HTTP 400. No vision quality benchmark yet. Details: [docs/advanced.md](advanced.md#image-input).
 
+DeepSeek-V4.1-Flash with `--vision 1` (a model with a vision container) accepts the same message parts, as `data:`
+URLs or base64 only: an `http(s)` image URL is HTTP 400 there, as are an undecodable image, one over
+`--max-image-mib` (64 MiB encoded by default) and one of more than 40 megapixels. Its engine runs the vision tower itself (no PyTorch). Details:
+[model page](models/deepseek-v4.1-flash.md#image-input).
+
 ### Activation steering
 
 Qwen3.8-27B, Flash-Next, DeepSeek-V4.1-Flash, GLM-5.3-Flash and Inkling-2-Mini can steer the model with control vectors in the llama.cpp

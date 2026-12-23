@@ -595,6 +595,132 @@ long_.cut_at = 5000
 check("no second cut-in before the long prompt had a pass", adm.pick_next(1000.0, [long_]), [])
 g.queue[:] = []
 
+print("[dsv4-vision] a request whose pictures are still being encoded is not started and holds nobody up")
+
+
+class PicEngine(FakeEngine):
+    """An engine that encodes a queued request's pictures on a worker thread (DSV4: mm_ready, mm_slices): `pending` =
+    the picture lists still being encoded."""
+
+    def __init__(self, pool, nslots=4):
+        super().__init__(pool, nslots)
+        self.pending, self.asked = [], 0
+
+    def has(self, name):
+        return name == "mm_slices"
+
+    def mm_ready(self, mm):
+        self.asked += 1
+        return not any(mm is p for p in self.pending)
+
+
+def pjob(n, mm, waited=0.0):
+    j = job(n, waited=waited)
+    j.ids.mm = mm
+    return j
+
+
+e = PicEngine(10 ** 6)
+pics = [("a picture",)]
+q = [pjob(900, pics, waited=5), job(3000)]
+e.pending = [pics]
+g, adm = gen(e, q)
+check("the picture request is first by age but not ready: the text request starts", adm.admit_next(NOW, []), 1)
+check("... and it is not in the candidates at all", adm.pick_next(NOW, []), [1])
+g, adm = gen(e, [pjob(900, pics, waited=5)])
+check("alone and not ready: nothing starts (the scheduler goes on, it does not wait here)", adm.admit_next(NOW, []), None)
+e.pending = []
+g, adm = gen(e, q)
+check("its pictures are encoded: it starts, in its place in the order", adm.admit_next(NOW, []), 0)
+n0 = e.asked
+check("a text request is never asked about pictures", (adm.pics_ready(job(10)), e.asked - n0), (True, 0))
+g, adm = gen(FakeEngine(10 ** 6), [pjob(900, pics)])   # an engine without the worker (every other engine): as before
+check("an engine without mm_ready: a picture request is a candidate as before", adm.pick_next(NOW, []), [0])
+# while a prompt is in flight the starvation guard looks at the best READY request: a picture request still being
+# encoded, however long it has waited, does not make the guard hold everybody back
+class PicMulti(FakeMulti):
+    pending = ()
+
+    def has(self, name):
+        return name == "mm_slices"
+
+    def mm_ready(self, mm):
+        return not any(mm is p for p in self.pending)
+
+
+e = PicMulti(10 ** 7)
+e.pending = [pics]
+e.pos = {0: 1000}
+long_ = inflight(60000, 0, 1000)
+q = [pjob(20000, pics, waited=100), job(500)]
+g, adm = gen(e, q, **K)
+check("in flight: the not-ready picture request (waited 100 s) does not block a short text request",
+      adm.pick_next(NOW, [long_]), [1])
+e.pending = []
+g, adm = gen(e, q, **K)
+check("... once ready it is the oldest and, too large to join, holds the others back as any request does",
+      adm.pick_next(NOW, [long_]), [])
+
+print("[dsv4-vision] Generator.run hands a queued request's pictures to the engine's encode worker and takes them back")
+import threading  # noqa: E402
+import time  # noqa: E402
+
+
+class PrepEngine:
+    slots = [100000]
+
+    def __init__(self):
+        self.log = []
+
+    def mm_prepare(self, mm):
+        self.log.append(("prepare", mm, len(fg.queue)))   # (before the request is in the queue)
+
+    def mm_release(self, mm):
+        self.log.append(("release", mm))
+
+    def release(self, slot):
+        pass
+
+
+def run_one(engine, ids, end):
+    """Generator.run on a stand-in generator; `end(job)` plays the scheduler once the job is queued. -> what run raised"""
+    global fg
+    fg = types.SimpleNamespace(stopping=False, args=types.SimpleNamespace(mtp_k=3), engine=engine, cv=threading.Condition(), queue=[],
+                               metrics=types.SimpleNamespace(queued=lambda *a: None, finished=lambda *a: None))
+    out = []
+
+    def call():
+        try:
+            out.append(app.Generator.run(fg, ids, {}, lambda t: None, lambda: False))
+        except BaseException as ex:  # noqa: B902
+            out.append(ex)
+
+    t = threading.Thread(target=call)
+    t.start()
+    t0 = time.time()
+    while not fg.queue and t.is_alive() and time.time() - t0 < 5:
+        time.sleep(0.002)
+    if fg.queue:
+        end(fg.queue[0])
+    t.join(5)
+    return out[0] if out else None
+
+
+pe = PrepEngine()
+ids = app.Ids(range(50))
+ids.mm = pics
+r = run_one(pe, ids, lambda j: j.fail(app.Cancelled("cancelled while queued")))
+check("a request with pictures: prepared before it is queued, released when its client left while queued",
+      (pe.log, type(r).__name__), ([("prepare", pics, 0), ("release", pics)], "Cancelled"))
+pe = PrepEngine()
+r = run_one(pe, app.Ids(range(50)), lambda j: j.fail(app.Cancelled("x")))
+check("a text request: the worker is not involved", pe.log, [])
+pe = PrepEngine()
+ids = app.Ids(range(200000))
+ids.mm = pics
+r = run_one(pe, ids, lambda j: None)
+check("a request refused before it is queued leaves nothing with the worker", (pe.log, type(r).__name__), ([], "ValueError"))
+
 print("FAIL: " + ", ".join(FAILS) if FAILS else "all passed")
 
 

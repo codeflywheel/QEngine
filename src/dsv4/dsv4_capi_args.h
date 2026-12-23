@@ -60,6 +60,13 @@ inline bool capi_parse(const char* args, Options& o, std::string& err) {
         else if (a == "--reserve-gb") o.reserve_gb = atof(v.c_str());
         else if (a == "--chunk") o.chunk = atoi(v.c_str());
         else if (a == "--host-budget-gib") o.host_budget_gib = atof(v.c_str());
+        // [dsv4-vision] image input (default off: nothing of it is read)
+        else if (a == "--vision") o.vision = atoi(v.c_str()) != 0;
+        else if (a == "--vision-dir") o.vision_dir = v;
+        else if (a == "--vision-resident") o.vision_resident = atoi(v.c_str()) != 0;
+        else if (a == "--vision-card") o.vision_card = atoi(v.c_str());
+        else if (a == "--vision-cache-mib") o.vision_cache_mib = std::max(0, atoi(v.c_str()));
+        else if (a == "--vision-pin-mib") o.vision_pin_mib = std::max(0, atoi(v.c_str()));
         else if (a == "--tier-reset" || a == "--archive-gib") continue;   // (read by dsv4_create)
         else { err = "unknown argument " + a; return false; }
     }

@@ -4008,9 +4008,13 @@ __global__ void k_eg_decode_fp8(const uint8_t* rows, int nrows, float* emb) {
 }
 // gate: kv [n][25600] (keys 4 x 5120, value 5120); h [n][4][5120] += sigmoid(ssqrt(dot)) * value
 // block per (row, stream)
-__global__ void k_eg_gate(const float* kv, const float* qk, float* h) {
-    __shared__ float red[3][32];
+// mask [dsv4-vision] (null = every row): mask[i] != 0 = row i is an image token's: it takes no Engram contribution
+// (the reference's gate.masked_fill(~token_mask, 0)); the block returns before it reads or writes h. A null mask is
+// the text path: the check changes no arithmetic (upstream PR #159, wannagoxuf)
+__global__ void k_eg_gate(const float* kv, const float* qk, float* h, const uint8_t* mask = nullptr) {
     int i = blockIdx.x, s = blockIdx.y, t = threadIdx.x;
+    if (mask != nullptr && mask[i]) return;
+    __shared__ float red[3][32];
     const float* key = kv + (size_t)i * (HC + 1) * D + (size_t)s * D;
     const float* val = kv + (size_t)i * (HC + 1) * D + (size_t)HC * D;
     float* hs = h + ((size_t)i * HC + s) * D;
