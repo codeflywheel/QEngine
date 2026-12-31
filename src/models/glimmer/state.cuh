@@ -208,6 +208,7 @@ struct Tower {                                                // vision_work.cuh
     uint32_t first[NG_MAX] = {}, pages[NG_MAX] = {};         // the stretch of the pool it has on each, 0: none
     size_t copies_bytes = 0, copies_had = 0;                 // card 1 of three: its block at the end of the copies of old keys, 0: none; what was mapped there before
     int shut[NG_MAX] = {};                                   // calls for which a card is left out: it had no block after all
+    long calls = 0, in_flight = 0, resting = 0, no_plan = 0, no_block = 0;   // of images_work since the start: all, and those that launched nothing new, by why
     cudaEvent_t slice[NG_MAX][2] = {};                       // ends of its last two slices of work, by card
     int at = 0;
     // It begins no new pass before these times: somebody waits for the memory that it works in. [0] the memory guard, for another program: only time ends that rest;

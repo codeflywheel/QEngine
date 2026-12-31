@@ -164,7 +164,7 @@ COPY tools/qengine_convert.py tools/import_checkpoint.py ./tools/
 COPY tools/dsv4/gguf_set.py ./tools/dsv4/
 RUN set -u; n=0; ok=0; failed=""; \
     for t in test_agents test_assets test_bg_rearm test_content_markers test_dsv4_card_arrays test_dsv4_gguf_set test_dsv4_qetop \
-             glimmer_close_unit test_glimmer_format \
+             glimmer_close_unit test_glimmer_format test_images_fault \
              test_inkling_ctx test_inkling_logprobs test_inkling_pool_full test_inkling_toolcall \
              test_loop_guard test_lsa_map test_parser_chunks test_protect_ids test_qformats test_reasoning_effort \
              test_sched test_tool_arg_coerce test_tool_order test_toolcall_parse test_turn_key; do \

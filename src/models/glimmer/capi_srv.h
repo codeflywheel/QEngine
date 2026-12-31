@@ -211,6 +211,7 @@ private:
     int64_t clock_ = 0;
     long made_ = 0;                                           // Engine::images_made when it last grew
     double made_at_ = 0;                                      // and when that was
+    double waited_told_ = 0;                                  // when a prompt that waits for its images was last logged
     long long copies_ = 0;                                    // host copies launched since the last wait
     const Conv* source_ = nullptr;                            // the conversation a new one branches off from: neither it nor its copies are given up
     Rates rate_;                                              // what the rounds so far were expected to bring (grow_together), by the number of replies

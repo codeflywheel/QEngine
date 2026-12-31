@@ -21,7 +21,7 @@ struct Env {
     Engine e;
     Sessions s;
     Env(int slots, int pages, double host_gb) : e(config(slots, pages)), s(e, slots, (size_t)(host_gb * 1e9)) {
-        M.bad = 0, M.dstale = M.dpos = M.rows = M.saves = 0, M.rnd.seed(5), JOBS.clear(), BLOCK_PAGES = 0;
+        M.bad = 0, M.dstale = M.dpos = M.rows = M.saves = 0, M.rnd.seed(5), JOBS.clear(), BLOCK_PAGES = 0, IMG_BLOCK = 180;
         M.ids_of = [this](int slot) { for (auto& c : s.all()) if (c->slot == slot) return c->ids; throw std::runtime_error("ids_of"); };
     }
     int begin(const std::vector<int>& p, int sys, int job = 0) { return s.begin(p.data(), (int)p.size(), sys, {}, {}, job); }
@@ -310,6 +310,20 @@ static void cases() {
       const bool why = !v.s.running(a)->fault.empty();
       v.s.release(a);
       res("images that fail end their prompt only", r == -3 && bdone && why && JOBS[4].holds == 1 && v.s.first(b) >= 0 && !M.bad); }
+    // Two cards: a global page is half as large for the tower, so its pass needs twice as many. Idle conversations fill the pool until a few less than
+    // that are free. 2026-12-30: 248 pages free, 228 offered, 231 needed; nothing more was evicted and every image failed after 180 s
+    { LAZY = true; Env v(8, 1194, 2);
+      IMG_BLOCK = 360;
+      v.s.image_wait = .3;
+      for (int k = 0; k < 4; k++) v.talk(text(200 + k, 10000), 0, 20);
+      const int free = v.e.pages_free();
+      JOBS[6] = {{100}, 3, 1, false, 231};
+      const int a = v.begin(cat(image(6, 100), text(7, 60)), 0, 6);
+      const auto t0 = std::chrono::steady_clock::now();
+      int r = 0;
+      while (!r && std::chrono::steady_clock::now() - t0 < std::chrono::seconds(3)) { r = v.s.prefill(a, 4096); std::this_thread::sleep_for(std::chrono::milliseconds(2)); }
+      v.s.release(a);
+      res("a full pool makes room for the whole pass of an image", r == 1 && !M.bad, std::to_string(r) + ", " + std::to_string(free) + " pages free before"); }
     // a prompt with a long video waits as long as its images come, not 180 s in all; a tower that brings nothing ends it
     { LAZY = true; Env v(4, 6000, 2);
       v.s.image_wait = .15;

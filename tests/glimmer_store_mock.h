@@ -123,6 +123,8 @@ double Engine::memory_take() { const int n = std::min<int>(2 * std::max(0, -WANT
 struct MockJob { std::vector<int> counts; int slices, holds; bool fails; int need = 20; };   // need: global pages of the block
 inline std::map<int, MockJob> JOBS;
 inline int BLOCK_PAGES = 0;
+inline int IMG_BLOCK = 180;                                    // global pages that hold the largest pass (one card)
+int Engine::images_block() const { return IMG_BLOCK; }
 bool Engine::images_hold(int j) { return JOBS.count(j) && ++JOBS[j].holds; }
 void Engine::images_release(int j) { if (--JOBS.at(j).holds < 0) throw std::runtime_error("an image job released twice"); }
 int Engine::images_state(int j) const { const auto i = JOBS.find(j); return i == JOBS.end() || (i->second.fails && !i->second.slices) ? -1 : !i->second.slices; }
@@ -138,6 +140,7 @@ void Engine::images_rest(int) {}                                // (tests/glimme
 void Engine::images_got(int) {}
 void Engine::images_finish() { images_pages_back(); }
 bool Engine::images_rests() const { return false; }
+std::string Engine::images_text() const { return ""; }
 bool Engine::images_work(int pages) {
     for (auto& j : JOBS) if (j.second.slices) {
         if (BLOCK_PAGES < j.second.need) {                    // `pages`: free beside the block the tower has

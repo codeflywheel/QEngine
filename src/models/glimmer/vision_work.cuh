@@ -161,12 +161,26 @@ bool Engine::images_pages_back() {
     if (any) use();
     return any;
 }
+std::string Engine::images_text() const {
+    const Tower& t = p->tower;
+    if (!t.v) return "no tower";
+    char b[256];
+    std::snprintf(b, sizeof b, "; calls %ld: slice in flight %ld, resting %ld, no plan %ld, no block %ld; pages of card 0 %u, left out for %d calls", t.calls, t.in_flight, t.resting, t.no_plan, t.no_block,
+                  t.pages[0], t.shut[0]);
+    return t.v->text() + b;
+}
+int Engine::images_block() const {
+    constexpr size_t PASS_B = 360 * PAGE_B;                   // 392 MB: more than the largest image's pass needs
+    const size_t page = (size_t)std::max(1, p->cards[0].nkv) * PAGE_B;   // a global page on the images' card: two K/V heads on one card, one on two or three
+    return (int)((PASS_B + page - 1) / page);
+}
 bool Engine::images_work(int pages) {
     Tower& t = p->tower;
     if (!t.v || !t.v->busy()) return false;
+    t.calls++;
     for (int i = 0; i < t.n; i++) {                           // at most two slices wait on the streams
         if (t.n > 1) p->on(p->cards[t.rank[i]]);
-        if (cudaEventQuery(t.slice[i][t.at]) == cudaErrorNotReady) { use(); return false; }
+        if (cudaEventQuery(t.slice[i][t.at]) == cudaErrorNotReady) { t.in_flight++; use(); return false; }
     }
     size_t avail[NG_MAX] = {};
     for (int i = 0; i < t.n; i++) {
@@ -174,7 +188,10 @@ bool Engine::images_work(int pages) {
         if (t.shut[i] > 0) t.shut[i]--;
         else avail[i] = k.nkv ? (size_t)std::max(0, pages) * k.nkv * PAGE_B : p->copies_room();
     }
-    if (!t.rests() && t.v->plan(avail))
+    bool planned = false;
+    if (t.rests()) t.resting++;
+    else if (!(planned = t.v->plan(avail))) t.no_plan++;
+    if (planned)
         for (int i = 0; i < t.n; i++)
             if (const size_t need = t.v->need(i).work) {
                 Card& k = p->cards[t.rank[i]];
@@ -182,7 +199,7 @@ bool Engine::images_work(int pages) {
                 p->on(k);
                 char* b = k.nkv ? p->borrow(k, need, t.first[i], t.pages[i]) : p->borrow_copies(need);
                 if (b) t.v->lend(i, b, k.nkv ? (size_t)t.pages[i] * PAGE_B : t.copies_bytes);
-                else t.shut[i] = IMG_SHUT;                    // none: the next call plans again, without this card for a while
+                else t.shut[i] = IMG_SHUT, t.no_block++;      // none: the next call plans again, without this card for a while
             }
     cudaStream_t s[NG_MAX] = {};
     for (int i = 0; i < t.n; i++) s[i] = p->cards[t.rank[i]].s;

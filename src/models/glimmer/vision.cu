@@ -940,6 +940,13 @@ void Vision::release(int job) {
     p->shrink();
 }
 long Vision::made() const { std::lock_guard<std::mutex> g(p->mu); return p->made; }
+std::string Vision::text() const {
+    std::lock_guard<std::mutex> g(p->mu);
+    char b[256];
+    std::snprintf(b, sizeof b, "weights %d, queued %zu, in the pass %zu%s at step %d, computed %ld; card 0: patches %d, block %zu B, needs %zu B", p->weights.load(), p->queue.size(), p->run.size(),
+                  p->planned ? " (planned)" : "", p->step, (long)p->made, p->card[0].p1 - p->card[0].p0, p->card[0].work_bytes, p->planned ? p->need_now(p->card[0]) : (size_t)0);
+    return b;
+}
 bool Vision::busy() const { std::lock_guard<std::mutex> g(p->mu); p->poll(); return !p->queue.empty() || !p->run.empty(); }
 bool Vision::running() const { std::lock_guard<std::mutex> g(p->mu); p->poll(); return !p->run.empty() && !p->planned; }
 bool Vision::ahead() const { std::lock_guard<std::mutex> g(p->mu); p->poll(); return !p->run.empty() || (!p->queue.empty() && p->queue[0]->pair); }
