@@ -103,6 +103,7 @@ public:
     // with all threads. Only where the host has the memory to spare. True: nothing more to call for (read, failed, or not to be read ahead)
     bool read_ahead(bool quiet = true);
     // ---- the engine's worker
+    std::string text() const;                                     // what waits and what runs, for a log line
     bool busy() const;                                            // images wait for, or are in, GPU work
     bool running() const;                                         // a pass has begun and is not through
     bool ahead() const;                                           // a pass runs, or pairs of a video come next: work that needs no waiting prompt. An image's bits depend on its

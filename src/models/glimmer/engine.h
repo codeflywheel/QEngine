@@ -162,6 +162,7 @@ public:
     bool images_work(int pages);                             // a slice of the tower's work behind the steps so far, on all of its cards; it may borrow so many free global pages. False: nothing (more) to do now
     bool images_pages_back();                                // what it borrowed returns to the pool (and to card 1's copies); false: nothing, or still in use
     int images_pages() const;                                // global pages of the pool it has
+    int images_block() const;                                // global pages that hold any image's pass: more on two or three cards, where a page is smaller
     bool images_busy() const;                                // * images wait for the tower or are in it
     bool images_ahead() const;                               // it has work that needs no waiting prompt: a pass that runs, pairs of a video
     bool images_held() const;                                // it has memory of a card
@@ -170,6 +171,7 @@ public:
     void images_got(int pages);                              // a start got the pages it needs: the rest that was asked for so many, or fewer, ends (never the guard's)
     void images_finish();                                    // now, the caller waits: the pass that runs goes on to its end, and all of the tower's blocks go back
     bool images_rests() const;
+    std::string images_text() const;                         // of the tower, for the log of a prompt that waits for it
     bool images_read(bool quiet);                            // * the tower's weights behind the start, a piece at a time while `quiet` (Vision::read_ahead); true: no more calls needed
     std::vector<int8_t> draft_rows();                        // the drafter's last rows of the first block of the last pass, but for the known token: INT8 [places][HID]
     std::vector<uint16_t> taps(int rows);                    // residual rows the drafter reads, of the last step: [rows][TAPS][HID] bf16

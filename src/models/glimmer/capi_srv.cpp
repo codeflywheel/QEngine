@@ -2,6 +2,7 @@
 #include <algorithm>
 #include <chrono>
 #include <cmath>
+#include <cstdio>
 #include <stdexcept>
 #include "attention_plan.h"
 #include "config.h"
@@ -401,7 +402,7 @@ bool Sessions::image_rows(Reply& r, int& k) {
     return false;
 }
 void Sessions::image_slice(bool nap) {
-    constexpr int BLOCK = 180;                                // global pages: 392 MB, more than the largest image needs
+    const int BLOCK = e_.images_block();                      // global pages that hold any image's pass
     // the replies keep some pages to grow into. In a pool so full that a prompt's images get none for 5 s they lend those too: who needs one then waits for the pass (step)
     bool starved = false;
     for (const auto& r : replies_) if (r && r->waits > 0) r->starved |= seconds() - std::max(r->waits, made_at_) > 5., starved |= r->starved;   // (it stays so: else a video gets a pass or two every 5 s)
@@ -525,8 +526,14 @@ int Sessions::prefill_multi(const std::vector<int>& slots, int budget, std::vect
         if (done[i] || !(r.waits > 0)) continue;
         const bool failed = e_.images_state(r.job) < 0;
         const double now = seconds(), idle = now - std::max(r.waits, made_at_);
-        if (failed || idle > image_wait || now - r.waits > image_most)
+        const bool gives_up = failed || idle > image_wait || now - r.waits > image_most;
+        if (gives_up)
             done[i] = -3, r.fault = failed ? "the images could not be computed" : idle > image_wait ? "no memory for the images on the card within 180 s" : "the images were not ready within 30 minutes";
+        if (gives_up || (idle > 5. && now - waited_told_ > 10.)) {   // what stands in the tower's way
+            waited_told_ = now;
+            fprintf(stderr, "glimmer: a prompt of %zu at %d waits %.0f s for its images%s; pool: %d pages free, %d spared, %d promised, tower %d, %s; %s\n", r.c->ids.size(), r.c->done, now - r.waits,
+                    gives_up ? " and is given up" : "", e_.pages_free(), spared(), promised(nullptr), e_.images_pages(), e_.images_rests() ? "resting" : "not resting", e_.images_text().c_str());
+        }
     }
     return rows;
 }

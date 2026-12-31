@@ -477,7 +477,10 @@ class Engine(SteeringMixin):  # + steer_info / set_steering / capture (server/st
     def prompt_fault(self, slot, code):
         """The error of a prompt whose prefill returned a code < 0 (qe_prefill_more, done[] of qe_prefill_multi)"""
         if code == -3:
-            return ImagesFailed("image input: the vision tower failed; try again later")
+            why = self.slot_fault(slot)
+            if why:
+                print(f"vision: slot {slot}: the prompt was given up: {why}", flush=True)
+            return ImagesFailed("image input: the vision tower failed" + (f" ({why})" if why else "") + "; try again later")
         return SequenceFault(self.slot_fault(slot) or f"the prompt could not be computed (code {code}); see the server log")
 
     def can_prefill_multi(self):
